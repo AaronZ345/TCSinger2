@@ -2,8 +2,7 @@ import sys
 import numpy as np
 import torch
 import logging
-import pandas as pd
-import glob
+from ldm.data.manifest import load_manifest
 import ast
 logger = logging.getLogger(f'main.{__name__}')
 
@@ -490,22 +489,9 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         self.batch_min_length = 50
         self.mel_num = mel_num
         self.drop = drop
-        manifest_files = []
-        for dir_path in spec_dir_path.split(','):
-            manifest_files += glob.glob(f'{dir_path}/**/*.tsv',recursive=True)
-        df_list = [pd.read_csv(manifest,sep='\t') for manifest in manifest_files]
-        df = pd.concat(df_list,ignore_index=True)
-
-        if split == 'train':
-            self.dataset = df.iloc[100:]
-        elif split == 'valid' or split == 'val':
-            self.dataset = df.iloc[:100]
-        elif split == 'test':
-            df = self.add_name_num(df)
-            self.dataset = df
-        else:
-            raise ValueError(f'Unknown split {split}')
-        self.dataset = self.dataset.reset_index(drop=True)
+        self.dataset = load_manifest(spec_dir_path, split)
+        if split == 'test':
+            self.dataset = self.add_name_num(self.dataset)
         print('dataset len:', len(self.dataset))
 
     def add_name_num(self, df):

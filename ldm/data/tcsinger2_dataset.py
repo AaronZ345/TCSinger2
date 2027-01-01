@@ -3,9 +3,9 @@ import numpy as np
 import torch
 from typing import TypeVar, Optional, Iterator
 import logging
-import pandas as pd
+from ldm.data.manifest import load_manifest
+from ldm.data.prompts import prompt_paths, style_caption
 from ldm.data.joinaudiodataset_anylen import *
-import glob
 import math
 import ast
 import random
@@ -508,23 +508,10 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         self.max_tokens = max_tokens
         assert mode in ['pad', 'tile']
         self.collate_mode = mode
-        manifest_files = []
-        for dir_path in main_spec_dir_path.split(','):
-            manifest_files += glob.glob(f'{dir_path}/*.tsv')
-        df_list = [pd.read_csv(manifest, sep='\t') for manifest in manifest_files]
-        self.df_main = pd.concat(df_list, ignore_index=True)
         self.language_to_id = {language: idx for idx, language in enumerate(language_set)}
-
-        if split == 'train':
-            self.dataset = self.df_main.iloc[300:]
-        elif split == 'valid' or split == 'val':
-            self.dataset = self.df_main.iloc[:300]
-        elif split == 'test':
-            self.df_main = self.add_name_num(self.df_main)
-            self.dataset = self.df_main
-        else:
-            raise ValueError(f'Unknown split {split}')
-        self.dataset = self.dataset.reset_index(drop=True)
+        self.dataset = load_manifest(main_spec_dir_path, split)
+        if split == 'test':
+            self.dataset = self.add_name_num(self.dataset)
         print('dataset len:', len(self.dataset), "drop_rate", self.drop)
 
     def add_name_num(self, df):
@@ -619,15 +606,9 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         if prompt_type in ("text", "none"):
             prompt = np.full((self.mel_num, self.min_batch_len), self.pad_value, dtype=np.float32)
         elif prompt_type in ("singing", "speech"):
-            prompt_value = data.get("prompt_mel")
-            if prompt_type == "speech":
-                keys = speech_keys + (("prompt_mel",) if explicit_prompt_type else ())
-                prompt_value = next((data.get(k) for k in keys
-                                     if isinstance(data.get(k), str) and data.get(k).strip()), None)
-            if not isinstance(prompt_value, str):
-                raise ValueError("Missing prompt mel")
-            prompt_list = ast.literal_eval(prompt_value) if prompt_value.startswith("[") else [prompt_value]
-            prompt = np.load(random.choice(prompt_list))
+            paths = prompt_paths(data, prompt_type)
+            path = random.choice(paths) if self.split == 'train' else paths[0]
+            prompt = np.load(path, allow_pickle=False)
         else:
             raise ValueError(f"Unknown prompt_type: {prompt_type}")
         if prompt.shape[1] > self.max_batch_len:
@@ -727,16 +708,7 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         # Adding language_id
         language_id = self.language_to_id[data['language']]
 
-        caption = ""
-        if prompt_type != "none":
-            if self.cond_drop is not None or np.random.rand() > 0.1:
-                caption += f', A Singer: {data["singer"]}'
-            if self.cond_drop is not None or np.random.rand() > 0.1:
-                caption += f', in Language: {data["language"]},'
-            if data['emotion'] != 'no' and (self.cond_drop is not None or np.random.rand() > 0.1):
-                caption += f', with Emotion: {data["emotion"]} and Singing Method: {data["singing_method"]},'
-            if data['technique'] != 'no' and (self.cond_drop is not None or np.random.rand() > 0.1):
-                caption += f', using Technique: {data["technique"]}'
+        caption = style_caption(data, prompt_type)
 
         item['prompt'] = prompt
         item['prompt_type'] = prompt_type
