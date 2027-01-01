@@ -1,412 +1,208 @@
-"""
-Modified for contrastive learning: 
-- Added speech encoder with same architecture as main encoder
-- Frozen original autoencoder parameters
-- Added contrastive loss between singing and speech features
-"""
-
+import glob
 import os
 import torch
 import torch.nn as nn
-import pytorch_lightning as pl
 import torch.nn.functional as F
-from contextlib import contextmanager
-from packaging import version
-import numpy as np
+from ldm.models.autoencoder1d import AutoencoderKL as SingingVAE, Normalize, nonlinearity
 from ldm.modules.distributions.distributions import DiagonalGaussianDistribution
-from torch.optim.lr_scheduler import LambdaLR
 from ldm.util import instantiate_from_config
-from utils.commons.rel_transformer import RelTransformerEncoder
 
 
-class AutoencoderKL(pl.LightningModule):
-    def __init__(self,
-                 embed_dim,
-                 ddconfig,
-                 lossconfig,
-                 ckpt_path=None,
-                 ignore_keys=[],
-                 image_key="image",
-                 monitor=None,
-                 contrastive_temp=0.07,  # Temperature for contrastive loss
-                 **kwargs,
-                 ):
-        super().__init__()
-        self.image_key = image_key
+class AutoencoderKL(SingingVAE):
+    contrastive_checkpoint_prefixes = (
+        "encoder.", "decoder.", "quant_conv.", "post_quant_conv.", "dur_predictor.",
+        "note_encoder.", "ph_encoder.", "speech_encoder.", "speech_quant_conv.",
+        "ph_embed.", "midi_embed.", "ph_conv.", "midi_conv.", "txt_proj.",
+        "cross_attn.", "text_latent_proj.")
+
+    @staticmethod
+    def resolve_checkpoint(path):
+        if glob.has_magic(path):
+            matches = [p for p in glob.glob(path) if os.path.isfile(p)]
+            if not matches:
+                raise FileNotFoundError(f"No checkpoint matches {path}")
+            return max(matches, key=lambda p: (os.path.getmtime(p), p))
+        return path
+
+    @classmethod
+    def validate_checkpoint(cls, missing_keys, prefix=""):
+        required = tuple(prefix + key for key in cls.contrastive_checkpoint_prefixes)
+        if any(key.startswith(required) for key in missing_keys):
+            raise ValueError("Incomplete Custom Audio Encoder checkpoint")
+
+    def __init__(self, embed_dim, ddconfig, lossconfig, ckpt_path=None,
+                 ignore_keys=(), image_key="image", monitor=None,
+                 contrastive_temp=0.07, contrastive_weight=1.0,
+                 text_encoder_config=None, text_feature_dim=1024,
+                 require_contrastive_checkpoint=False):
+        super().__init__(embed_dim, ddconfig, lossconfig, image_key=image_key, monitor=monitor)
+        for module in (self.dur_predictor, self.note_encoder, self.ph_encoder):
+            module.requires_grad_(False)
         self.contrastive_temp = contrastive_temp
-        
-        # Original autoencoder components
-        self.encoder = Encoder1D(**ddconfig)
-        self.decoder = Decoder1D(**ddconfig)
-        self.loss = instantiate_from_config(lossconfig)
-        assert ddconfig["double_z"]
-        self.quant_conv = torch.nn.Conv1d(2*ddconfig["z_channels"], 2*embed_dim, 1)
-        self.post_quant_conv = torch.nn.Conv1d(embed_dim, ddconfig["z_channels"], 1)
-        self.embed_dim = embed_dim
-        hidden=ddconfig['hidden_size']
-        self.ph_embed   = nn.Embedding(476, hidden)
+        self.contrastive_weight = contrastive_weight
+        self.downsample_rate = 2 ** len(ddconfig["down_layers"])
+        hidden = ddconfig["hidden_size"]
+        self.ph_embed = nn.Embedding(476, hidden)
         self.midi_embed = nn.Embedding(100, hidden)
-        self.ph_conv   = nn.Conv1d(hidden, hidden, 3, padding=1)
+        self.ph_conv = nn.Conv1d(hidden, hidden, 3, padding=1)
         self.midi_conv = nn.Conv1d(hidden, hidden, 3, padding=1)
-        
-        # Add speech encoder (same architecture as main encoder)
         self.speech_encoder = Encoder1D(**ddconfig)
-        
-        # Store learning rate
-        self.learning_rate = kwargs.get('learning_rate', 1e-4)
+        self.speech_quant_conv = nn.Conv1d(2 * ddconfig["z_channels"], 2 * embed_dim, 1)
+        self.text_encoder = instantiate_from_config(text_encoder_config) if text_encoder_config else None
+        if self.text_encoder is not None:
+            self.text_encoder.eval().requires_grad_(False)
+            text_feature_dim = self.text_encoder.embed_dim
+        self.txt_proj = nn.Linear(text_feature_dim, hidden, bias=False)
+        self.cross_attn = nn.MultiheadAttention(hidden, num_heads=8, batch_first=True)
+        self.text_latent_proj = nn.Conv1d(hidden, embed_dim, 1)
+        if require_contrastive_checkpoint and not ckpt_path:
+            raise ValueError("A Custom Audio Encoder checkpoint is required")
+        if ckpt_path:
+            self.init_from_ckpt(ckpt_path, ignore_keys, require_contrastive_checkpoint)
 
-        self.dur_predictor = DurationPredictor(
-            ddconfig['hidden_size'],
-            n_chans=ddconfig['hidden_size'],
-            n_layers=ddconfig['dur_predictor_layers'],
-            dropout_rate=ddconfig['predictor_dropout'],
-            kernel_size=ddconfig['dur_predictor_kernel'])
-        
-        self.note_encoder = NoteEncoder(n_vocab=100, hidden_channels=ddconfig['hidden_size'])
-        self.ph_encoder = RelTransformerEncoder(
-                476, ddconfig['hidden_size'], ddconfig['hidden_size'],
-                ddconfig['hidden_size']*4, ddconfig['num_heads'], ddconfig['enc_layers'],
-                ddconfig['enc_ffn_kernel_size'], ddconfig['dropout'], prenet=ddconfig['enc_prenet'], pre_ln=ddconfig['enc_pre_ln'])
+    def init_from_ckpt(self, path, ignore_keys=(), require_contrastive=False):
+        checkpoint = torch.load(self.resolve_checkpoint(path), map_location="cpu")
+        state = checkpoint.get("state_dict", checkpoint)
+        state = {k: v for k, v in state.items() if not any(k.startswith(i) for i in ignore_keys)}
+        incompatible = self.load_state_dict(state, strict=False)
+        if require_contrastive:
+            self.validate_checkpoint(incompatible.missing_keys)
 
-        # Freeze original autoencoder parameters AFTER loading checkpoint
-        self.freeze_original_ae()
-        
-        # ---------- 文本编码器（冻结） ----------
-        txt_cfg = {
-            "target": "ldm.modules.encoders.modules.FrozenTextVocalEmbedder",
-            "params": {"version": "useful_ckpts/flan-t5-large",
-                       "max_length": 80}
-        }
-        self.text_encoder = instantiate_from_config(txt_cfg)
-        self.text_encoder.eval().requires_grad_(False)
+    def encode_speech(self, x):
+        return DiagonalGaussianDistribution(self.speech_quant_conv(self.speech_encoder(x)))
 
-        # 输出维度 → hidden 的线性映射
-        txt_dim = self.text_encoder.embed_dim   
-        self.txt_proj = nn.Linear(txt_dim, hidden, bias=False)
+    def encode_text_score(self, ph, midi, text, text_mask=None):
+        if ph.ndim == 3:
+            ph = ph.squeeze(1)
+            midi = midi.squeeze(1)
+        if not torch.is_tensor(text):
+            if self.text_encoder is None:
+                raise ValueError("Text features or a text encoder are required")
+            text, text_mask = self.text_encoder.encode_text(text)
+        h = self.ph_conv(self.ph_embed(ph.long()).transpose(1, 2))
+        h = h + self.midi_conv(self.midi_embed(midi.long()).transpose(1, 2))
+        query = h.transpose(1, 2)
+        text = self.txt_proj(text)
+        cross, _ = self.cross_attn(query, text, text,
+                                   key_padding_mask=None if text_mask is None else ~text_mask.bool(),
+                                   need_weights=False)
+        h = self.text_latent_proj(h + cross.transpose(1, 2))
+        if h.shape[-1] < self.downsample_rate:
+            h = F.pad(h, (0, self.downsample_rate - h.shape[-1]))
+        return F.avg_pool1d(h, self.downsample_rate)
 
-        # Cross-Attention：query=h_content(seq=T) ; key/value = text(seq=L)
-        self.cross_attn = nn.MultiheadAttention(
-            embed_dim=hidden, num_heads=8, batch_first=True)
-        
-        if monitor is not None:
-            self.monitor = monitor
-        if ckpt_path is not None:
-            self.init_from_ckpt(ckpt_path, ignore_keys=ignore_keys)
-            
-    def freeze_original_ae(self):
-        """Freeze original autoencoder components and set to eval mode"""
-        # Freeze parameters
-        for param in list(self.encoder.parameters()) + \
-                    list(self.decoder.parameters()) + \
-                    list(self.quant_conv.parameters()) + \
-                    list(self.dur_predictor.parameters()) + \
-                    list(self.note_encoder.parameters()) + \
-                    list(self.ph_encoder.parameters()) + \
-                    list(self.post_quant_conv.parameters()):
-            param.requires_grad = False
-            
-        # Set to eval mode
-        self.encoder.eval()
-        self.decoder.eval()
-        self.quant_conv.eval()
-        self.post_quant_conv.eval()
-        self.dur_predictor.eval()
-        self.note_encoder.eval()
-        self.ph_encoder.eval()
+    def encode_prompt(self, acoustic, text, text_mask=None):
+        prompt = acoustic["prompt"]
+        kinds = acoustic.get("prompt_type", ["singing"] * prompt.shape[0])
+        if isinstance(kinds, str):
+            kinds = [kinds] * prompt.shape[0]
+        if len(kinds) != prompt.shape[0]:
+            raise ValueError("prompt_type must have one entry per sample")
+        out = {}
+        for kind in set(kinds):
+            indices = [i for i, value in enumerate(kinds) if value == kind]
+            index = torch.tensor(indices, device=prompt.device)
+            if kind == "singing":
+                z = self.encode(prompt[index]).mode()
+            elif kind == "speech":
+                z = self.encode_speech(prompt[index]).mode()
+            elif kind == "text":
+                z = self.encode_text_score(acoustic["ph"][index], acoustic["midi"][index],
+                                           text[index], None if text_mask is None else text_mask[index])
+            elif kind == "none":
+                z = prompt.new_zeros(len(indices), self.embed_dim,
+                                     max(1, prompt.shape[-1] // self.downsample_rate))
+            else:
+                raise ValueError(f"Unknown prompt_type: {kind}")
+            out.update(zip(indices, z.unbind(0)))
+        length = max(z.shape[-1] for z in out.values())
+        return torch.stack([F.pad(out[i], (0, length - out[i].shape[-1])) for i in range(len(kinds))])
 
-    def init_from_ckpt(self, path, ignore_keys=list()):
-        """Load checkpoint, handling both original and full checkpoints"""
-        sd = torch.load(path, map_location="cpu")
-        
-        # Handle different checkpoint formats
-        if "state_dict" in sd:
-            state_dict = sd["state_dict"]
-        else:
-            state_dict = sd
-            
-        # Filter keys and handle missing speech_encoder
-        keys = list(state_dict.keys())
-        new_state_dict = {}
-        
-        for k in keys:
-            # Skip ignored keys
-            skip = False
-            for ik in ignore_keys:
-                if k.startswith(ik):
-                    print("Deleting key {} from state_dict.".format(k))
-                    skip = True
-                    break
-            if skip:
-                continue
-                
-            # Handle keys for speech_encoder if missing in checkpoint
-            if k.startswith("speech_encoder.") and k not in self.state_dict():
-                print(f"Key {k} not found in model, skipping")
-                continue
-                
-            new_state_dict[k] = state_dict[k]
-        
-        # Load state dict strictly for matching keys
-        self.load_state_dict(new_state_dict, strict=False)
-        print(f"AutoencoderKL Restored from {path} Done")
-        
-        # Re-freeze after loading (in case loading changed requires_grad)
-        self.freeze_original_ae()
+    def _pool(self, latent, lengths=None):
+        if lengths is None:
+            return F.normalize(latent.mean(dim=-1), dim=-1)
+        lengths = (lengths.to(latent.device) // self.downsample_rate).clamp(1, latent.shape[-1])
+        mask = torch.arange(latent.shape[-1], device=latent.device)[None, :] < lengths[:, None]
+        return F.normalize((latent * mask[:, None]).sum(dim=-1) / lengths[:, None], dim=-1)
 
-    def encode(self, x):
-        h = self.encoder(x)
-        moments = self.quant_conv(h)
-        posterior = DiagonalGaussianDistribution(moments)
-        return posterior
+    def _directional_loss(self, left, right, ids, negatives=None):
+        similarity = left @ right.T / self.contrastive_temp
+        batch_size = similarity.shape[0]
+        targets = torch.arange(batch_size, device=similarity.device)
+        if ids is not None:
+            duplicate = torch.as_tensor([[a == b for b in ids] for a in ids], device=similarity.device)
+            duplicate.fill_diagonal_(False)
+            similarity = similarity.masked_fill(duplicate, float("-inf"))
+        if negatives is not None:
+            values, mask = negatives
+            scores = torch.einsum("bd,bnd->bn", left, values) / self.contrastive_temp
+            similarity = torch.cat([similarity, scores.masked_fill(~mask, float("-inf"))], dim=1)
+        return F.cross_entropy(similarity, targets)
 
-    def decode(self, z):
-        z = self.post_quant_conv(z)
-        dec = self.decoder(z)
-        return dec
+    def _pair_loss(self, left, right, ids, left_neg=None, right_neg=None):
+        return (self._directional_loss(left, right, ids, right_neg) +
+                self._directional_loss(right, left, ids, left_neg)) / 2
 
-    def forward(self, input, sample_posterior=True):
-        posterior = self.encode(input)
-        if sample_posterior:
-            z = posterior.sample()
-        else:
-            z = posterior.mode()
-        dec = self.decode(z)
-        return dec, posterior
+    def _negative_embeddings(self, batch, key, encode):
+        values, mask = batch.get(key), batch.get(key + "_mask")
+        if values is None or values.shape[1] == 0 or not mask.any():
+            return None
+        flat = values[mask]
+        lengths = batch[key + "_lengths"][mask]
+        latents = encode(flat).mode()
+        pooled = self._pool(latents, lengths)
+        features = pooled.new_zeros(*mask.shape, pooled.shape[-1])
+        features[mask] = pooled
+        return features, mask
+
+    def contrastive_loss(self, batch, posterior):
+        sing = self._pool(posterior.mode(), batch.get("singing_lengths"))
+        speech = self._pool(self.encode_speech(batch["spec_speech"]).mode(), batch.get("speech_lengths"))
+        text = self._pool(self.encode_text_score(batch["ph_array"], batch["pitch_array"], batch["caption"]),
+                          batch.get("singing_lengths"))
+        ids = batch.get("item_name")
+        sing_neg = self._negative_embeddings(batch, "neg_singing", self.encode)
+        speech_neg = self._negative_embeddings(batch, "neg_speech", self.encode_speech)
+        return (self._pair_loss(sing, speech, ids, sing_neg, speech_neg) +
+                self._pair_loss(speech, text, ids, speech_neg) +
+                self._pair_loss(sing, text, ids, sing_neg)) / 3
 
     def get_input(self, batch, k):
-        x = batch[k]
-        assert len(x.shape) == 3
-        x = x.to(memory_format=torch.contiguous_format).float()
-        f0 = batch['f0']
-        f0 = f0.to(memory_format=torch.contiguous_format).float()
-        return [x, f0]
+        return [batch[k].float(), batch["f0"].float()]
 
-    def pred_duration(self, ph, notedurs, pitches, notetypes, padding_mask=None):
-        # 获取音素嵌入
-        ph_emb = self.ph_encoder(ph) 
-        
-        # 获取音符特征
-        note_features = self.note_encoder(pitches, notedurs, notetypes)
-        
-        # 合并特征
-        combined = ph_emb + note_features
-        
-        # 预测duration (B, T)
-        pred_durs = self.dur_predictor(combined, x_padding=padding_mask)
-        
-        return pred_durs
-
-    def get_negative_loss(self, h_speech, h_neg_pool):
-        """
-        h_speech : [B, H, T]  – positive anchor
-        h_neg_pool : [B, N, H]  – pre-pooled negative features
-        """
-        if h_neg_pool is None:
-            return 0.0
-
-        B, N, H = h_neg_pool.shape
-        speech_pool = F.normalize(h_speech.mean(2), dim=1)     # [B, H]
-        neg_flat    = F.normalize(h_neg_pool.reshape(B*N, H), dim=1)  # [B*N, H]
-
-        sim = torch.matmul(speech_pool, neg_flat.t()) / self.contrastive_temp  # [B, B*N]
-        labels = torch.full((B,), -1, device=sim.device, dtype=torch.long)     # 没正样本 → label -1
-        return F.cross_entropy(sim, labels, ignore_index=-1)
-
-    def get_contrastive_loss(self, h_sing, h_speech):
-        """Compute contrastive loss between singing and speech features"""
-        # Pool features along time dimension
-        h_sing_pool = h_sing.mean(dim=2)  # [B, C]
-        h_speech_pool = h_speech.mean(dim=2)  # [B, C]
-        
-        # Normalize features
-        h_sing_pool = F.normalize(h_sing_pool, p=2, dim=1)
-        h_speech_pool = F.normalize(h_speech_pool, p=2, dim=1)
-        
-        # Compute similarity matrix
-        sim_matrix = torch.matmul(h_sing_pool, h_speech_pool.t())  # [B, B]
-        sim_matrix /= self.contrastive_temp
-        
-        # Create labels (diagonal is positive)
-        labels = torch.arange(sim_matrix.size(0), device=sim_matrix.device)
-        
-        # Calculate contrastive loss
-        loss = F.cross_entropy(sim_matrix, labels)
-        return loss
+    def _step(self, batch, optimizer_idx, split):
+        x, _ = self.get_input(batch, self.image_key)
+        reconstruction, posterior = self(x)
+        loss, metrics = self.loss(x, reconstruction, posterior, optimizer_idx, self.global_step,
+                                  last_layer=self.get_last_layer(), split=split)
+        if optimizer_idx == 0:
+            contrastive = self.contrastive_loss(batch, posterior)
+            loss = loss + self.contrastive_weight * contrastive
+            metrics[f"{split}/loss_contrastive"] = contrastive.detach()
+            metrics[f"{split}/loss"] = loss.detach()
+        return loss, metrics
 
     def training_step(self, batch, batch_idx, optimizer_idx):
-        inputs = self.get_input(batch, self.image_key)
-        x = inputs[0]
-        
-        # Get speech input
-        x_speech = batch['spec_speech']
-        assert x_speech.shape[1:] == x.shape[1:], \
-            f"Speech shape {x_speech.shape} != Singing shape {x.shape}"
-        
-        ph  = batch['ph_array']     # [B, T]
-        midi= batch['pitch_array']  # [B, T]
-        h_ph   = self.ph_embed(ph).transpose(1, 2)          # [B, H, T]
-        h_midi = self.midi_embed(midi).transpose(1, 2)      # [B, H, T] 
-        h_ph_conv   = self.ph_conv(h_ph)
-        h_midi_conv = self.midi_conv(h_midi)
-        h_content   = h_ph_conv + h_midi_conv      # [B, H, T]
-
-        # ---------- 文本 → cross-attention ----------
-        captions = batch['caption']                # List[str] 长度 B
-        with torch.no_grad():
-            txt_feat = self.text_encoder(captions) # [B, L, txt_dim]
-        txt_feat   = self.txt_proj(txt_feat)       # [B, L, H]
-
-        q = h_content.permute(0, 2, 1)             # [B, T, H]
-        cross_out, _ = self.cross_attn(q, txt_feat, txt_feat,
-                                       key_padding_mask=None)  # [B,T,H]
-        cross_out = cross_out.permute(0, 2, 1)     # [B, H, T]
-
-        h_content = h_content + cross_out       
-        
-        # Original autoencoder processing (frozen)
-        with torch.no_grad():
-            reconstructions, posterior = self(x)
-
-        # Get features from both encoders
-        with torch.no_grad():
-            h_sing = self.encoder(x)  # Frozen encoder
-        h_speech = self.speech_encoder(x_speech)  # Trainable speech encoder
-
-        h_neg_pool = None
-        if 'neg_singing' in batch:
-            neg = batch['neg_singing']            # [B, N_neg, C, T]
-            B, N, C, T = neg.shape
-            neg = neg.view(B*N, C, T)
-            with torch.no_grad():
-                h_neg = self.encoder(neg)         # [B*N, H, T] (encoder 已冻结)
-            h_neg_pool = h_neg.mean(2)            # pool-T → [B*N, H]
-            h_neg_pool = h_neg_pool.view(B, N, -1)  # [B, N, H]
-
-        # Calculate contrastive loss
-        loss_ss  = self.get_contrastive_loss(h_sing,     h_speech)
-        loss_cs  = self.get_contrastive_loss(h_content,  h_speech)
-        loss_neg = self.get_negative_loss(h_speech, h_neg_pool)
-        contrastive_loss = loss_ss + loss_cs + loss_neg
-        self.log("loss_contrastive", contrastive_loss, prog_bar=True, 
-                logger=True, on_step=True, on_epoch=True)
-        
-        return contrastive_loss
+        loss, metrics = self._step(batch, optimizer_idx, "train")
+        self.log_dict(metrics, on_step=True, on_epoch=False)
+        return loss
 
     def validation_step(self, batch, batch_idx):
-        # -------- 1. 取输入 --------
-        x, _ = self.get_input(batch, self.image_key)           # singing spec
-        x_speech = batch['spec_speech']                        # speech spec
-        ph   = batch['ph_array']
-        midi = batch['pitch_array']
-        captions = batch['caption']                            # List[str]
+        _, first = self._step(batch, 0, "val")
+        _, second = self._step(batch, 1, "val")
+        self.log_dict({**first, **second}, on_step=False, on_epoch=True)
+        return first
 
-        # -------- 2. 计算 h_content --------
-        h_ph   = self.ph_embed(ph).transpose(1, 2)
-        h_midi = self.midi_embed(midi).transpose(1, 2)
-        h_content = self.ph_conv(h_ph) + self.midi_conv(h_midi)
-
-        with torch.no_grad():
-            txt_feat = self.text_encoder(captions)             # [B, L, txt_dim]
-        txt_feat = self.txt_proj(txt_feat)                     # [B, L, H]
-
-        q = h_content.permute(0, 2, 1)                         # [B, T, H]
-        cross_out, _ = self.cross_attn(q, txt_feat, txt_feat)
-        h_content = h_content + cross_out.permute(0, 2, 1)
-
-        # -------- 3. 正/负特征 --------
-        with torch.no_grad():
-            h_sing = self.encoder(x)                           # 冻住
-        h_speech = self.speech_encoder(x_speech)               # 可训练
-
-        h_neg_pool = None
-        if 'neg_singing' in batch:
-            neg = batch['neg_singing']                         # [B, N, C, T]
-            B, N, C, T = neg.shape
-            neg = neg.view(B * N, C, T)
-            with torch.no_grad():
-                h_neg = self.encoder(neg)                      # [B*N, H, T]
-            h_neg_pool = h_neg.mean(2).view(B, N, -1)          # [B, N, H]
-
-        # -------- 4. 计算损失 --------
-        loss_ss  = self.get_contrastive_loss(h_sing, h_speech)
-        loss_cs  = self.get_contrastive_loss(h_content, h_speech)
-        loss_neg = self.get_negative_loss(h_speech, h_neg_pool)
-        val_loss = loss_ss + loss_cs + loss_neg
-
-        self.log("val/loss_contrastive", val_loss, prog_bar=True, on_epoch=True)
-
-        return val_loss
-
-
-    def test_step(self, batch, batch_idx):
-        inputs = self.get_input(batch, self.image_key)
-        x = inputs[0]
-        
-        with torch.no_grad():
-            reconstructions, posterior = self(x)
-            mse_loss = F.mse_loss(reconstructions, x)
-            self.log('test/mse_loss', mse_loss)
-            
-            test_ckpt_path = os.path.basename(self.trainer.tested_ckpt_path)
-            savedir = os.path.join(self.trainer.log_dir, f'output_imgs_{test_ckpt_path}', 'fake_class')
-            
-            if batch_idx == 0:
-                os.makedirs(savedir, exist_ok=True)
-                print(f"Test outputs saved to: {savedir}")
-            
-            file_names = batch['f_name']
-            reconstructions = reconstructions.cpu().numpy()
-            
-            for b in range(reconstructions.shape[0]):
-                vname_num_split_index = file_names[b].rfind('_')
-                v_n = file_names[b][:vname_num_split_index]
-                num = file_names[b][vname_num_split_index+1:]
-                save_img_path = os.path.join(savedir, f'{v_n}.npy')
-                np.save(save_img_path, reconstructions[b])
-        
-        return None
-        
     def configure_optimizers(self):
-        params = list(self.speech_encoder.parameters()) + \
-                 list(self.ph_conv.parameters()) + \
-                 list(self.midi_conv.parameters()) + \
-                 list(self.txt_proj.parameters()) + \
-                 list(self.cross_attn.parameters())
-        return torch.optim.Adam(params, lr=self.learning_rate)
+        modules = (self.encoder, self.decoder, self.quant_conv, self.post_quant_conv,
+                   self.speech_encoder, self.speech_quant_conv, self.ph_embed, self.midi_embed,
+                   self.ph_conv, self.midi_conv, self.txt_proj, self.cross_attn, self.text_latent_proj)
+        generator = torch.optim.Adam([p for module in modules for p in module.parameters()],
+                                     lr=self.learning_rate, betas=(0.9, 0.999))
+        discriminator = torch.optim.Adam(self.loss.discriminator.parameters(),
+                                         lr=self.learning_rate, betas=(0.9, 0.999))
+        return [generator, discriminator], []
 
-    def get_last_layer(self):
-        return self.decoder.conv_out.weight
-
-    @torch.no_grad()
-    def log_images(self, batch, only_inputs=False, **kwargs):
-        # Original implementation remains unchanged
-        log = dict()
-        x = self.get_input(batch, self.image_key)
-        f0 = x[1]
-        x = x[0]
-        mel_gt = x
-        x = x.to(self.device)
-        f0 = f0.to(self.device)
-
-        if not only_inputs:
-            xrec, posterior = self(x)
-            log["samples"] = self.decode(torch.randn_like(posterior.sample())).unsqueeze(1)
-            mel_rec = xrec
-            log["reconstructions"] = mel_rec.unsqueeze(1)
-            log["f0"] = f0.cpu()
-            
-        log["inputs"] = mel_gt.unsqueeze(1)
-        log['f0_gt'] = f0.cpu()
-
-        return log
-
-
-def Normalize(in_channels, num_groups=32):
-    return torch.nn.GroupNorm(num_groups=num_groups, num_channels=in_channels, eps=1e-6, affine=True)
-
-def nonlinearity(x):
-    # swish
-    return x*torch.sigmoid(x)
 
 class ResnetBlock1D(nn.Module):
     def __init__(self, *, in_channels, out_channels=None, conv_shortcut=False,

@@ -197,6 +197,7 @@ class FrozenTextVocalEmbedder(AbstractEncoder):
         self.tokenizer = T5Tokenizer.from_pretrained(version)
         self.transformer = T5EncoderModel.from_pretrained(version).to(device)
         self.device = device
+        self.embed_dim = self.transformer.config.d_model
         self.max_length = max_length  # TODO: typical value?
         if freeze:
             self.freeze()
@@ -208,26 +209,22 @@ class FrozenTextVocalEmbedder(AbstractEncoder):
             param.requires_grad = False
 
     @torch.no_grad()
+    def encode_text(self, text, device=None, return_cuda=True):
+        device = next(self.transformer.parameters()).device if device is None else device
+        batch_encoding = self.tokenizer(text=text, truncation=True, max_length=self.max_length,
+                                        return_length=True, return_overflowing_tokens=False,
+                                        padding="max_length", return_tensors="pt")
+        tokens = batch_encoding["input_ids"].to(device)
+        mask = batch_encoding["attention_mask"].to(device)
+        self.transformer.eval()
+        z = self.transformer(input_ids=tokens, attention_mask=mask).last_hidden_state.detach()
+        return (z, mask) if return_cuda else (z.cpu(), mask.cpu())
+
+    @torch.no_grad()
     def forward(self, cond, device=None, return_cuda=True):
-        text = cond['caption']
-        acoustic = cond['acoustic']
-        batch_encoding = self.tokenizer(text=text, truncation=True, max_length=self.max_length, return_length=True,
-                                        return_overflowing_tokens=False, padding="max_length", return_tensors="pt")
-        tokens = batch_encoding["input_ids"].to(self.device if device is None else device)
-        outputs = self.transformer(input_ids=tokens)
-        if return_cuda:
-            z = outputs.last_hidden_state.detach()
-        else:
-            z = outputs.last_hidden_state.cpu().detach()
-
-        ret = {
-            'caption': z,
-            'acoustic': acoustic,
-            'name': cond['name'],
-            'infer': cond['infer']
-        }
-
-        return ret
+        z, mask = self.encode_text(cond["caption"], device=device, return_cuda=return_cuda)
+        return {"caption": z, "caption_mask": mask, "acoustic": cond["acoustic"],
+                "name": cond["name"], "infer": cond["infer"]}
 
     def encode(self, text):
         return self(text)

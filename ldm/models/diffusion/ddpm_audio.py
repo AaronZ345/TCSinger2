@@ -334,16 +334,8 @@ class LatentDiffusion_audio(DDPM):
             # if bs is not None:
             #     c = c[:bs]
 
-            if 'prompt_embed' not in c['acoustic'].keys():
-                cc = c['acoustic']['prompt'].to(self.device)
-                # print(cc.shape)
-                # assert False
-                cc=self.encode_first_stage(cc)
-                zc=self.get_first_stage_encoding(cc).detach()
-                c['acoustic']['prompt_embed']=zc
-                
-            # print(f'ccccccshape:{c["acoustic"]["acoustic"].shape}')
-            
+            self.prepare_prompt_condition(c)
+
             if bs is not None:
                 # print('name', batch['name'])
                 # print('acoustic.shape 0', c['acoustic']['acoustic'].shape)
@@ -381,6 +373,20 @@ class LatentDiffusion_audio(DDPM):
             out.append(xc)
 
         return out
+
+    @torch.no_grad()
+    def prepare_prompt_condition(self, cond):
+        acoustic = cond["acoustic"]
+        if "prompt_embed" not in acoustic:
+            if hasattr(self.first_stage_model, "encode_prompt"):
+                encoded = cond if torch.is_tensor(cond["caption"]) else self.get_learned_conditioning(cond)
+                latent = self.first_stage_model.encode_prompt(acoustic, encoded["caption"],
+                                                              encoded.get("caption_mask"))
+                acoustic["prompt_embed"] = (latent * self.scale_factor).detach()
+            else:
+                posterior = self.encode_first_stage(acoustic["prompt"].to(self.device))
+                acoustic["prompt_embed"] = self.get_first_stage_encoding(posterior).detach()
+        return cond
 
     @torch.no_grad()
     def decode_first_stage(self, z, predict_cids=False, force_not_quantize=False):

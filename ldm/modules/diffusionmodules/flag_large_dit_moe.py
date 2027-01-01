@@ -360,10 +360,7 @@ class Attention(nn.Module):
             cu_seqlens_q, cu_seqlens_k = cu_seq_lens
             max_seqlen_in_batch_q, max_seqlen_in_batch_k = max_seq_lens
 
-            if self.proportional_attn:
-                softmax_scale = math.sqrt(math.log(seqlen, self.base_seqlen) / self.head_dim)
-            else:
-                softmax_scale = math.sqrt(1 / self.head_dim)
+            softmax_scale = math.sqrt(1 / self.head_dim)
             attn_output_unpad = flash_attn_varlen_func(
                 query_states,
                 key_states,

@@ -42,11 +42,12 @@ model:
         num_experts: 4
 
     first_stage_config:
-      target: ldm.models.autoencoder1d.AutoencoderKL
+      target: ldm.models.autoencoder1d_con.AutoencoderKL
       params:
         embed_dim: 20
         monitor: val/rec_loss
-        ckpt_path: logs/2025-07-08T23-39-28_ae_singing/checkpoints/last.ckpt
+        ckpt_path: logs/*_ae_con/checkpoints/last.ckpt
+        require_contrastive_checkpoint: true
         ddconfig:
           double_z: true
           in_channels: 80
@@ -119,7 +120,7 @@ data:
     main_spec_dir_path: 'data/sing'
     other_spec_dir_path: ''
     mel_num: 80
-    drop: 0.1
+    cond_drop: 0.2
     spec_crop_len: 3760
     train:
       target: ldm.data.tcsinger2_dataset.JoinSpecsTrain
