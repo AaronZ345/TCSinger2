@@ -524,22 +524,15 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
             self.dataset = self.df_main
         else:
             raise ValueError(f'Unknown split {split}')
-        self.dataset.reset_index(inplace=True)
+        self.dataset = self.dataset.reset_index(drop=True)
         print('dataset len:', len(self.dataset), "drop_rate", self.drop)
 
     def add_name_num(self, df):
-        """each file may have different caption, we add num to filename to identify each audio-caption pair"""
-        name_count_dict = {}
-        change = []
-        for t in df.itertuples():
-            name = getattr(t, 'name')
-            if name in name_count_dict:
-                name_count_dict[name] += 1
-            else:
-                name_count_dict[name] = 0
-            change.append((t[0], name_count_dict[name]))
-        for t in change:
-            df.loc[t[0], 'name'] = str(df.loc[t[0], 'name']) + f'_{t[1]}'
+        df = df.copy()
+        if "item_name" not in df:
+            df["item_name"] = df["name"]
+        names = df["item_name"].astype(str)
+        df["f_name"] = names + "_" + names.groupby(names, sort=False).cumcount().astype(str)
         return df
 
     def ordered_indices(self):
@@ -757,7 +750,7 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         item['language'] = language_id
 
         if self.split == 'test':
-            item['f_name'] = data['item_name']
+            item['f_name'] = data['f_name']
         return item
 
     def __len__(self):
@@ -797,6 +790,8 @@ class DDPIndexBatchSampler(Sampler):    # 让长度相似的音频的indices合�
                 rank = 0
             else:
                 rank = dist.get_rank()
+        if batch_size <= 0 or num_replicas <= 0:
+            raise ValueError("batch_size and num_replicas must be positive")
         if rank >= num_replicas or rank < 0:
             raise ValueError(
                 "Invalid rank {}, rank should be in the interval"
@@ -813,23 +808,20 @@ class DDPIndexBatchSampler(Sampler):    # 让长度相似的音频的indices合�
         # is no need to drop any data, since the dataset will be split equally.
         # print(num_replicas, len(self.batches))
         
-        if self.drop_last and len(self.batches) % self.num_replicas != 0:
-            self.batches = self.batches[:len(self.batches)//self.num_replicas*self.num_replicas]
-        if len(self.batches) > self.num_replicas:
-            self.batches = self.batches[self.rank::self.num_replicas]
-        else: # may happen in sanity checking
-            self.batches = [self.batches[0]]
-        print(f"after split batches_num {len(self.batches)}")
+        if self.drop_last:
+            self.batches = self.batches[:len(self.batches) // self.num_replicas * self.num_replicas]
+        self.batches = self.batches[self.rank::self.num_replicas]
         self.shuffle = shuffle
-        if self.shuffle:
-            self.batches = np.random.permutation(self.batches)
         self.seed = seed
+        self._rank_batches = list(self.batches)
+        self.set_epoch(0)
+        print(f"after split batches_num {len(self.batches)}")
 
-    def set_epoch(self,epoch):
+    def set_epoch(self, epoch):
         self.epoch = epoch
+        self.batches = list(self._rank_batches)
         if self.shuffle:
-            np.random.seed(self.seed+self.epoch)
-            self.batches = np.random.permutation(self.batches)
+            random.Random(self.seed + self.epoch).shuffle(self.batches)
 
     def build_batches(self):
         batches, batch = [], []

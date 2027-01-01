@@ -505,22 +505,13 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
             self.dataset = df
         else:
             raise ValueError(f'Unknown split {split}')
-        self.dataset.reset_index(inplace=True)
+        self.dataset = self.dataset.reset_index(drop=True)
         print('dataset len:', len(self.dataset))
 
-    def add_name_num(self,df):
-        """each file may have different caption, we add num to filename to identify each audio-caption pair"""
-        name_count_dict = {}
-        change = []
-        for t in df.itertuples():
-            name = getattr(t,'name')
-            if name in name_count_dict:
-                name_count_dict[name] += 1
-            else:
-                name_count_dict[name] = 0
-            change.append((t[0],name_count_dict[name]))
-        for t in change:
-            df.loc[t[0],'name'] = df.loc[t[0],'name'] + f'_{t[1]}'
+    def add_name_num(self, df):
+        df = df.copy()
+        names = df["item_name" if "item_name" in df else "name"].astype(str)
+        df["f_name"] = names + "_" + names.groupby(names, sort=False).cumcount().astype(str)
         return df
 
     def __getitem__(self, idx):
@@ -528,8 +519,12 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         item = {}
         spec = np.load(data['mel_path']) # mel spec [80, 3750]
         f0=np.load(data['audio_path'].replace('.wav','_f0.npy')) # f0 [1,3750]
-        f0 = np.expand_dims(f0, axis=0)  
-        f0=f0[:,:spec.shape[1]]
+        f0 = np.asarray(f0).reshape(1, -1)
+        length = min(spec.shape[1], f0.shape[1])
+        if length == 0:
+            raise ValueError(f"Empty mel or F0: {data['audio_path']}")
+        spec = spec[:, :length]
+        f0 = f0[:, :length]
         
         ph = ast.literal_eval(data['ph'])
         ph_durs = ast.literal_eval(data['ph_durs'])
@@ -540,17 +535,13 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         ph2id = {ph: idx for idx, ph in enumerate(ph_set)}
         ph = [ph2id[p] for p in ph]
 
-        if spec.shape[1] < self.batch_max_length:
-            spec = np.tile(spec, reps=(self.batch_max_length//spec.shape[1])+1)
-        if f0.shape[1] < self.batch_max_length:
-            f0 = np.tile(f0, reps=(self.batch_max_length//f0.shape[1])+1)
-
-        # 随机选择
-        if spec.shape[1] > self.batch_max_length:
-            start = np.random.randint(spec.shape[1] - self.batch_max_length)
-            spec = spec[:, start: start + self.batch_max_length]
-        if f0.shape[1] > self.batch_max_length:
-            f0=f0[:, start: start + self.batch_max_length]
+        if length < self.batch_max_length:
+            repeats = (self.batch_max_length + length - 1) // length
+            spec = np.tile(spec, (1, repeats))
+            f0 = np.tile(f0, (1, repeats))
+        start = np.random.randint(spec.shape[1] - self.batch_max_length + 1)
+        spec = spec[:, start:start + self.batch_max_length]
+        f0 = f0[:, start:start + self.batch_max_length]
 
         PH_MAX_LEN = 30
         if len(ph) > PH_MAX_LEN:
@@ -574,7 +565,7 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         item['notetypes'] = np.array(ep_types)
         item['ph_durs'] = np.array(ph_durs)
         if self.split == 'test':
-            item['f_name'] = data['name']
+            item['f_name'] = data['f_name']
         return item
 
     def __len__(self):

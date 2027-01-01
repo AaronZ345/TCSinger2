@@ -264,10 +264,16 @@ class DataModuleFromConfig(pl.LightningDataModule):# batchloader outputshape sho
 
     def _test_dataloader(self, shuffle=False):
         init_fn = None
-        # do not shuffle dataloader for iterable dataset
-        return DataLoader(self.datasets["test"], batch_size=self.batch_size,
-                          num_workers=self.num_workers, worker_init_fn=init_fn, shuffle=shuffle,
-                          collate_fn=getattr(self.datasets["test"], "collater", None))
+        dataset = self.datasets["test"]
+        if isinstance(dataset, ldm.data.tcsinger2_dataset.JoinManifestSpecs):
+            from ldm.data.tcsinger2_dataset import DDPIndexBatchSampler
+            sampler = DDPIndexBatchSampler(dataset.ordered_indices(), batch_size=self.batch_size,
+                                           shuffle=shuffle, drop_last=False)
+            return DataLoader(dataset, batch_sampler=sampler, num_workers=self.num_workers,
+                              collate_fn=dataset.collater, worker_init_fn=init_fn)
+        return DataLoader(dataset, batch_size=self.batch_size, num_workers=self.num_workers,
+                          worker_init_fn=init_fn, shuffle=shuffle,
+                          collate_fn=getattr(dataset, "collater", None))
 
     def _predict_dataloader(self, shuffle=False):
         init_fn = None

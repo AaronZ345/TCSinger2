@@ -86,58 +86,69 @@ class CFM(LatentDiffusion_audio):
 
         return loss, loss_dict
 
+    @staticmethod
+    def _slice_condition(condition, batch_size):
+        if isinstance(condition, dict):
+            return {key: CFM._slice_condition(value, batch_size) for key, value in condition.items()}
+        if torch.is_tensor(condition) and condition.ndim:
+            return condition[:batch_size]
+        if isinstance(condition, (list, tuple)):
+            return condition[:batch_size]
+        return condition
+
+    def _sampling_condition(self, cond, batch_size):
+        batch_size = min(batch_size, cond["acoustic"]["mel2ph"].shape[0])
+        cond = self._slice_condition(cond, batch_size)
+        if not torch.is_tensor(cond["caption"]):
+            cond = self.get_learned_conditioning(cond)
+        cond["infer"] = True
+        return self.prepare_prompt_condition(cond), batch_size
+
     @torch.no_grad()
     def sample(self, cond, batch_size=16, timesteps=None, shape=None, x_latent=None, t_start=None, **kwargs):
-        if shape is None:
-            # if self.channels > 0:
-            #     shape = (batch_size, self.channels, self.mel_dim, self.mel_length)
-            # else:
-            #     shape = (batch_size, self.mel_dim, self.mel_length)
-            mel_length = math.ceil(cond['acoustic']['mel2ph'].shape[2] * 1 / 4)
-            shape = (self.channels, self.mel_dim, mel_length) if self.channels > 0 else (self.mel_dim, mel_length)
-        if cond is not None:
-            if isinstance(cond, dict):
-                cond = {key: cond[key][:batch_size] if not isinstance(cond[key], list) else
-                list(map(lambda x: x[:batch_size], cond[key])) for key in cond}
-            else:
-                cond = [c[:batch_size] for c in cond] if isinstance(cond, list) else cond[:batch_size]
-
-        neural_ode = NeuralODE(self.ode_wrapper(cond), solver='euler', sensitivity="adjoint", atol=1e-4, rtol=1e-4)
-        t_span = torch.linspace(0, 1, 25 if timesteps is None else timesteps)
-        if t_start is not None:
-            t_span = t_span[t_start:]
-
-        x0 = torch.randn(shape, device=self.device) if x_latent is None else x_latent
-        eval_points, traj = neural_ode(x0, t_span)
-
-        return traj[-1], traj
+        from ldm.models.diffusion.cfm1_audio_sampler import CFMSampler
+        cond, batch_size = self._sampling_condition(cond, batch_size)
+        sampler = CFMSampler(self, num_timesteps=self.num_timesteps)
+        return sampler.sample(cond=cond, batch_size=batch_size, timesteps=timesteps,
+                              shape=shape, x_latent=x_latent, t_start=t_start)
 
     def ode_wrapper(self, cond):
-        # self.estimator receives x, mask, mu, t, spk as arguments
         return Wrapper(self, cond)
 
     @torch.no_grad()
-    def sample_cfg(self, cond, unconditional_guidance_scale, unconditional_conditioning, batch_size=16, timesteps=None, shape=None, x_latent=None, t_start=None, **kwargs):
-        if shape is None:
-            mel_length = math.ceil(cond['acoustic']['mel2ph'].shape[2] * 1 / 4)
-            shape = (self.channels, self.mel_dim, mel_length) if self.channels > 0 else (self.mel_dim, mel_length)
-        if cond is not None:
-            if isinstance(cond, dict):
-                cond = {key: cond[key][:batch_size] if not isinstance(cond[key], list) else
-                list(map(lambda x: x[:batch_size], cond[key])) for key in cond}
-            else:
-                cond = [c[:batch_size] for c in cond] if isinstance(cond, list) else cond[:batch_size]
+    def sample_cfg(self, cond, unconditional_guidance_scale, unconditional_conditioning,
+                   batch_size=16, timesteps=None, shape=None, x_latent=None, t_start=None, **kwargs):
+        from ldm.models.diffusion.cfm1_audio_sampler import CFMSampler
+        cond, batch_size = self._sampling_condition(cond, batch_size)
+        if unconditional_conditioning is None:
+            if unconditional_guidance_scale != 1:
+                raise ValueError("Unconditional conditioning is required for classifier-free guidance")
+            return self.sample(cond=cond, batch_size=batch_size, timesteps=timesteps,
+                               shape=shape, x_latent=x_latent, t_start=t_start)
+        unconditional_conditioning, uncond_size = self._sampling_condition(unconditional_conditioning, batch_size)
+        if uncond_size != batch_size:
+            raise ValueError("Conditional and unconditional batch sizes must match")
+        sampler = CFMSampler(self, num_timesteps=self.num_timesteps)
+        samples, trajectory, _ = sampler.sample_cfg(cond, unconditional_guidance_scale,
+                                                    unconditional_conditioning, batch_size=batch_size,
+                                                    timesteps=timesteps, shape=shape,
+                                                    x_latent=x_latent, t_start=t_start)
+        return samples, trajectory
 
-        neural_ode = NeuralODE(self.ode_wrapper_cfg(cond, unconditional_guidance_scale, unconditional_conditioning), solver='euler', sensitivity="adjoint", atol=1e-4, rtol=1e-4)
-        t_span = torch.linspace(0, 1, 25 if timesteps is None else timesteps)
+    @torch.no_grad()
+    def sample_log(self, cond, batch_size, ddim=False, ddim_steps=None, **kwargs):
+        return self.sample(cond=cond, batch_size=batch_size, timesteps=ddim_steps)
 
-        if t_start is not None:
-            t_span = t_span[t_start:]
-
-        x0 = torch.randn(shape, device=self.device) if x_latent is None else x_latent
-        eval_points, traj = neural_ode(x0, t_span)
-
-        return traj[-1], traj
+    @torch.no_grad()
+    def log_images(self, batch, N=8, n_row=4, sample=True, ddim_steps=25,
+                   ddim_eta=1., return_keys=None, quantize_denoised=False, inpaint=False,
+                   plot_denoise_rows=False, plot_progressive_rows=False,
+                   plot_diffusion_rows=False, **kwargs):
+        return super().log_images(batch, N=N, n_row=n_row, sample=sample, ddim_steps=ddim_steps,
+                                  ddim_eta=ddim_eta, return_keys=return_keys,
+                                  quantize_denoised=False, inpaint=False,
+                                  plot_denoise_rows=plot_denoise_rows,
+                                  plot_progressive_rows=False, plot_diffusion_rows=False, **kwargs)
 
     def ode_wrapper_cfg(self, cond, unconditional_guidance_scale, unconditional_conditioning):
         # self.estimator receives x, mask, mu, t, spk as arguments
@@ -167,8 +178,8 @@ class Wrapper(nn.Module):
         self.cond = cond
 
     def forward(self, t, x, args):
-        t = torch.tensor([t * 1000] * x.shape[0], device=t.device).long()
-        results,loss= self.net.apply_model(x, t, self.cond)
+        t = (t * self.net.num_timesteps).to(x.device).long().expand(x.shape[0])
+        results, _, _ = self.net.apply_model(x, t, self.cond)
         return results
 
 
@@ -184,7 +195,7 @@ class Wrapper_cfg(nn.Module):
         self.f0_preds = []          # 预测的 f0
 
     def forward(self, t, x, args):
-        t = torch.tensor([t * 1000] * x.shape[0], device=t.device).long()
+        t = (t * self.net.num_timesteps).to(x.device).long().expand(x.shape[0])
         e_t,loss,f0_pred= self.net.apply_model(x, t, self.cond)
         e_t_uncond,loss,f0_pred_uncond= self.net.apply_model(x, t, self.unconditional_conditioning)
         e_t = e_t_uncond + self.unconditional_guidance_scale * (e_t - e_t_uncond)    
