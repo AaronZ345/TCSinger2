@@ -11,6 +11,11 @@ df = pd.read_csv(filename, sep='\t', header=0, low_memory=False)
 
 # 需要填充"no"的列
 fill_with_no_cols = ['emotion', 'range', 'pace', 'singing_method']
+for col in fill_with_no_cols:
+    if col not in df:
+        df[col] = 'no'
+if 'language' not in df:
+    df['language'] = ''
 
 # tech类列
 tech_cols = [
@@ -109,12 +114,21 @@ df = df[df['ph'].apply(lambda x: len(x) if isinstance(x, list) else 0) >= 2]
 df = df[df['duration'] >= 2]
 
 # 去掉包含 '#歌词' 的 item_name
+df['item_name'] = df['item_name'].astype(str)
 df = df[~df['item_name'].str.contains('#歌词', na=False)]
 
 # 过滤掉note_durs, ph_durs, ep_notedurs 中有负数的行
-df = df[df['note_durs'].apply(lambda x: all(i >= 0 for i in ast.literal_eval(x)) if isinstance(x, str) else True)]
-df = df[df['ph_durs'].apply(lambda x: all(i >= 0 for i in ast.literal_eval(x)) if isinstance(x, str) else True)]
-df = df[df['ep_notedurs'].apply(lambda x: all(i >= 0 for i in ast.literal_eval(x)) if isinstance(x, str) else True)]
+def valid_durations(value):
+    if isinstance(value, str):
+        value = ast.literal_eval(value)
+    if isinstance(value, (list, tuple)):
+        return all(i >= 0 for i in value)
+    return pd.isna(value)
+
+for col in ('note_durs', 'ph_durs', 'ep_notedurs'):
+    if col in df:
+        df = df[df[col].apply(valid_durations)]
+
 
 # 填充 language 列
 def fill_language(row):
@@ -130,18 +144,35 @@ def fill_language(row):
 df['language'] = df.apply(fill_language, axis=1)
 
 # 增加technique列
-if 'technique' not in df.columns:
+if 'technique' not in df:
     df['technique'] = ''
-    for i, row in df.iterrows():
-        techniques = []
-        for col in tech_cols:
-            if isinstance(row[col], list) and 1 in row[col]:
-                techniques.append(col.split('_')[0])
-        df.at[i, 'technique'] = ' and '.join(techniques) if techniques else 'no'
+for i, row in df.iterrows():
+    if pd.notna(row['technique']) and row['technique'] != '':
+        continue
+    techniques = [col.split('_')[0] for col in tech_cols
+                  if isinstance(row.get(col), list) and 1 in row[col]]
+    df.at[i, 'technique'] = ' and '.join(techniques) if techniques else 'no'
 
-# 示例 DataFrame 和列操作
-df['prompt_mel'] = df['mel_path'].apply(lambda x: calculate_prompt_mel(x, max_prompts=10))
-df = df[df['prompt_mel'].apply(lambda x: x is not None and len(x) > 0)]  # 删除prompt_mel为空或没有找到路径的行
+def choose_prompt(row):
+    if row.get('prompt_type') == 'text':
+        return []
+    for key in ('speech_prompt_mel', 'speech_mel_path') if row.get('prompt_type') == 'speech' else ('prompt_mel',):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return ast.literal_eval(value) if value.lstrip().startswith('[') else [value]
+        if isinstance(value, list) and value:
+            return value
+    value = row.get('prompt_mel')
+    if row.get('prompt_type') == 'speech':
+        if isinstance(value, str) and value.strip():
+            return ast.literal_eval(value) if value.lstrip().startswith('[') else [value]
+        if isinstance(value, list) and value:
+            return value
+        return None
+    return calculate_prompt_mel(row['mel_path'], max_prompts=10)
+
+df['prompt_mel'] = df.apply(choose_prompt, axis=1)
+df = df[df['prompt_mel'].apply(lambda x: x is not None)]
 
 # 统计剩余数据的总duration
 total_duration = df['duration'].sum()
@@ -153,11 +184,8 @@ print(f"Total duration of remaining data: {total_duration} seconds")
 
 # 保存处理后的数据
 output_filename = './data/sing/new.tsv'
+os.makedirs(os.path.dirname(output_filename), exist_ok=True)
 df.to_csv(output_filename, index=False, sep='\t')
 
 print(f"Processed file saved to {output_filename}")
-
-# 保存处理后的数据
-output_filename = './data/sing/new.tsv'  # 输出文件路径
-df.to_csv(output_filename, index=False, sep='\t')
 

@@ -1,6 +1,8 @@
 import os
 import copy
 import tempfile
+import subprocess
+import sys
 from unittest.mock import patch
 import unittest
 
@@ -11,7 +13,8 @@ from torch import nn
 from omegaconf import OmegaConf
 
 from ldm.data.joinaudiodataset_con import JoinManifestSpecs
-from ldm.data.tcsinger2_dataset import JoinManifestSpecs as SingingDataset, ph_set
+from ldm.data.tcsinger2_dataset import JoinManifestSpecs as SingingDataset, ph_set, DDPIndexBatchSampler
+from ldm.data.joinaudiodataset_ae import JoinManifestSpecs as VAEDataset
 from ldm.models.autoencoder1d_con import AutoencoderKL
 from ldm.util import instantiate_from_config
 with patch.object(torch, "compile", lambda fn: fn):
@@ -155,6 +158,56 @@ class CustomAudioEncoderTest(unittest.TestCase):
             np.testing.assert_array_equal(explicit["prompt"], np.full((8, 32), 3))
             np.testing.assert_array_equal(typed["prompt"], np.full((8, 32), 3))
 
+    def test_distributed_batch_sampler(self):
+        batches = [list(DDPIndexBatchSampler(range(8), 2, num_replicas=4, rank=rank,
+                                             shuffle=False, drop_last=True)) for rank in range(4)]
+        self.assertEqual(batches, [[[0, 1]], [[2, 3]], [[4, 5]], [[6, 7]]])
+        for rank in range(4):
+            self.assertEqual(list(DDPIndexBatchSampler([], 2, num_replicas=4, rank=rank,
+                                                        shuffle=True, drop_last=True)), [])
+        ragged = [list(DDPIndexBatchSampler(range(9), 2, num_replicas=2, rank=rank,
+                                            shuffle=True, drop_last=False)) for rank in range(2)]
+        self.assertEqual(sorted(i for rank in ragged for batch in rank for i in batch), list(range(9)))
+
+    def test_vae_shared_crop_and_test_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample_mel.npy")
+            audio = os.path.join(tmp, "sample.wav")
+            np.save(path, np.tile(np.arange(16, dtype=np.float32), (8, 1)))
+            np.save(audio.replace(".wav", "_f0.npy"), np.arange(8, dtype=np.float32))
+            row = {"mel_path": path, "audio_path": audio, "item_name": "duplicate",
+                   "ph": repr([ph_set[0]]), "ph_durs": "[0.1]", "ep_pitches": "[50]",
+                   "ep_notedurs": "[0.1]", "ep_types": "[1]"}
+            pd.DataFrame([row, row]).to_csv(os.path.join(tmp, "manifest.tsv"), sep="\t", index=False)
+            dataset = VAEDataset("test", tmp, mel_num=8, spec_crop_len=16)
+            x, y = dataset[0], dataset[1]
+            self.assertEqual([x["f_name"], y["f_name"]], ["duplicate_0", "duplicate_1"])
+            np.testing.assert_array_equal(x["image"][0], x["f0"][0])
+            names = SingingDataset.add_name_num(None, pd.DataFrame([row, row]))
+            self.assertEqual(names["f_name"].tolist(), ["duplicate_0", "duplicate_1"])
+            self.assertEqual(names["item_name"].tolist(), ["duplicate", "duplicate"])
+
+    def test_postprocess_optional_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "data", "new"))
+            rows = []
+            for i in range(3):
+                mel = os.path.join(tmp, str(i) + "_mel.npy")
+                np.save(mel, np.ones((8, 32), dtype=np.float32))
+                rows.append({"mel_path": mel, "audio_path": os.path.join(tmp, str(i) + ".wav"),
+                             "item_name": str(i), "ph": repr([ph_set[0], ph_set[1]]),
+                             "ph_durs": "[1, 1]" if i < 2 else "[3, -1]",
+                             "ep_pitches": "[50, 51]", "ep_notedurs": "[1, 1]", "ep_types": "[1, 1]"})
+            rows[0]["prompt_type"] = "text"
+            pd.DataFrame(rows).to_csv(os.path.join(tmp, "data", "new", "data.tsv"), sep="\t", index=False)
+            script = os.path.abspath("preprocess/postprocess.py")
+            subprocess.run([sys.executable, script], cwd=tmp, check=True, capture_output=True)
+            result = pd.read_csv(os.path.join(tmp, "data", "sing", "new.tsv"), sep="\t")
+            self.assertEqual(result["item_name"].tolist(), [0, 1])
+            self.assertEqual(result["technique"].tolist(), ["no", "no"])
+            self.assertEqual(result["emotion"].tolist(), ["no", "no"])
+            self.assertEqual(result["language"].tolist(), ["Chinese", "Chinese"])
+
     def test_latent_diffusion_and_inference_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
             for date in ("2027-01-01T00-00-00", "2027-01-01T01-00-00"):
@@ -195,6 +248,20 @@ class CustomAudioEncoderTest(unittest.TestCase):
             self.assertEqual(result.shape, z.shape)
             self.assertEqual(f0.shape, (4, 1, 32))
             self.assertTrue(torch.isfinite(result).all())
+            initial = torch.randn(2, 4, 8)
+            output, trajectory = model.sample(cond, batch_size=2, timesteps=3, x_latent=initial)
+            self.assertEqual(output.shape, initial.shape)
+            self.assertEqual(trajectory.shape[1:], initial.shape)
+            output_cfg, _ = model.sample_cfg(cond, 1.5, cond, batch_size=2, timesteps=3, x_latent=initial)
+            self.assertEqual(output_cfg.shape, initial.shape)
+            self.assertEqual(cond["acoustic"]["ph"].shape[0], 4)
+            self.assertTrue(torch.isfinite(output).all())
+            test_result = model.test_step(batch, 0)
+            self.assertEqual(test_result["reconstruction"].shape, (4, 8, 32))
+            images = model.log_images(batch, N=2, ddim_steps=3, plot_denoise_rows=True)
+            self.assertEqual(images["samples"].shape, (2, 1, 8, 32))
+            self.assertNotIn("diffusion_row", images)
+            self.assertNotIn("progressive_row", images)
             main_checkpoint = os.path.join(tmp, "main.ckpt")
             config_path = os.path.join(tmp, "main.yaml")
             OmegaConf.save(cfg, config_path)

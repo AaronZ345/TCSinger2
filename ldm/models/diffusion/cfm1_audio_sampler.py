@@ -1,4 +1,5 @@
 import os
+import math
 from pytorch_memlab import LineProfiler,profile
 import torch
 import torch.nn as nn
@@ -45,23 +46,19 @@ class CFMSampler(object):
         x_noisy = t_unsqueeze * x1 + (1. - (1 - self.model.sigma_min) * t_unsqueeze) * x0
         return x_noisy
 
+    def _sample_shape(self, cond, batch_size, shape, x_latent):
+        if shape is None:
+            length = math.ceil(cond["acoustic"]["mel2ph"].shape[-1] / 4)
+            shape = ((self.model.channels, self.model.mel_dim, length)
+                     if self.model.channels > 0 else (self.model.mel_dim, length))
+        shape = (batch_size, *shape)
+        if x_latent is not None and tuple(x_latent.shape) != shape:
+            raise ValueError(f"Initial latent must have shape {shape}")
+        return shape
+
     @torch.no_grad()
     def sample(self, cond, batch_size=16, timesteps=None, shape=None, x_latent=None, t_start=None, **kwargs):
-        
-        # print(shape)
-        
-        if shape is None:
-            if self.model.channels > 0:
-                shape = (batch_size, self.model.channels, self.model.mel_dim, self.model.mel_length)
-            else:
-                shape = (batch_size, self.model.mel_dim, self.model.mel_length)
-        if len(shape)==3:
-            C, H, W = shape
-            shape = (batch_size, C, H, W)
-        else:
-            C, T = shape
-            shape = (batch_size, C, T) 
-
+        shape = self._sample_shape(cond, batch_size, shape, x_latent)
         neural_ode = NeuralODE(self.ode_wrapper(cond), solver='euler', sensitivity="adjoint", atol=1e-4, rtol=1e-4)
         t_span = torch.linspace(0, 1, 25 if timesteps is None else timesteps)
         if t_start is not None:
@@ -78,18 +75,7 @@ class CFMSampler(object):
 
     @torch.no_grad()
     def sample_cfg(self, cond, unconditional_guidance_scale, unconditional_conditioning, batch_size=16, timesteps=None, shape=None, x_latent=None, t_start=None, **kwargs):
-        if shape is None:
-            if self.model.channels > 0:
-                shape = (batch_size, self.model.channels, self.model.mel_dim, self.model.mel_length)
-            else:
-                shape = (batch_size, self.model.mel_dim, self.model.mel_length)
-
-        if len(shape)==3:
-            C, H, W = shape
-            shape = (batch_size, C, H, W)
-        else:
-            C, T = shape
-            shape = (batch_size, C, T) 
+        shape = self._sample_shape(cond, batch_size, shape, x_latent)
 
         wrapper = self.ode_wrapper_cfg(cond, unconditional_guidance_scale, unconditional_conditioning)
         neural_ode = NeuralODE(wrapper, solver='euler', sensitivity="adjoint",

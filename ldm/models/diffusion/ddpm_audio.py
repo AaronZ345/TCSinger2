@@ -429,28 +429,13 @@ class LatentDiffusion_audio(DDPM):
         loss = self(x, c)
         return loss
 
-    def test_step(self,batch,batch_idx):
-        cond = batch[self.cond_stage_key] #  * self.test_repeat
-        cond = self.get_learned_conditioning(cond) # c: string -> [B, T, Context_dim]
-        batch_size = len(cond)
-        enc_emb = self.sample(cond,batch_size,timesteps=self.num_timesteps)# shape = [batch_size,self.channels,self.mel_dim,self.mel_length]
-        xrec = self.decode_first_stage(enc_emb)
-        # reconstructions = (xrec + 1)/2 # to mel scale
-        # test_ckpt_path = os.path.basename(self.trainer.tested_ckpt_path)
-        # savedir = os.path.join(self.trainer.log_dir,f'output_imgs_{test_ckpt_path}','fake_class')
-        # if not os.path.exists(savedir):
-        #     os.makedirs(savedir)
-
-        # file_names = batch['f_name']
-        # nfiles = len(file_names)
-        # reconstructions = reconstructions.cpu().numpy().squeeze(1) # squuze channel dim
-        # for k in range(reconstructions.shape[0]):
-        #     b,repeat = k % nfiles, k // nfiles
-        #     vname_num_split_index = file_names[b].rfind('_')# file_names[b]:video_name+'_'+num
-        #     v_n,num = file_names[b][:vname_num_split_index],file_names[b][vname_num_split_index+1:]
-        #     save_img_path = os.path.join(savedir,f'{v_n}_sample_{num}_{repeat}.npy')# the num_th caption, the repeat_th repitition
-        #     np.save(save_img_path,reconstructions[b])
-        return None
+    def test_step(self, batch, batch_idx):
+        z, cond = self.get_input(batch, self.first_stage_key, force_c_encode=True)
+        sampled = self.sample(cond, batch_size=z.shape[0], return_intermediates=True,
+                              shape=tuple(z.shape[1:]))
+        latent = sampled[0] if isinstance(sampled, (tuple, list)) else sampled
+        return {"reconstruction": self.decode_first_stage(latent),
+                "name": batch.get("f_name", batch.get("name"))}
 
     def forward(self, x, c, *args, **kwargs):
         t = torch.randint(0, self.num_timesteps, (x.shape[0],), device=self.device).long()
@@ -746,7 +731,7 @@ class LatentDiffusion_audio(DDPM):
                     if k=='acoustic':
                         for i in cond[k].keys():
                             cond[k][i] = cond[k][i][:batch_size]
-                    else:
+                    elif k != 'infer':
                         cond[k] = cond[k][:batch_size]
             else:
                 cond = [c[:batch_size] for c in cond] if isinstance(cond, list) else cond[:batch_size]
