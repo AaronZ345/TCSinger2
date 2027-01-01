@@ -213,6 +213,14 @@ class DataModuleFromConfig(pl.LightningDataModule):# batchloader outputshape sho
         self.datasets = dict(
             (k, instantiate_from_config(self.dataset_configs[k]))
             for k in self.dataset_configs)
+        seen_audio = set()
+        for name in ("train", "validation", "test"):
+            dataset = self.datasets.get(name)
+            if isinstance(dataset, ldm.data.tcsinger2_dataset.JoinManifestSpecs):
+                audio_paths = {os.path.abspath(path) for path in dataset.dataset["audio_path"]}
+                if seen_audio.intersection(audio_paths):
+                    raise ValueError(f"{name} split shares audio with another split")
+                seen_audio.update(audio_paths)
         if self.wrap:
             for k in self.datasets:
                 self.datasets[k] = WrappedDataset(self.datasets[k])
@@ -285,7 +293,11 @@ class SpectrogramDataModuleFromConfig(DataModuleFromConfig):
         }
         for name, split in {'train': train, 'validation': validation, 'test': test}.items():
             if split is not None:
-                split.params.specs_dataset_cfg = specs_dataset_cfg
+                if name == 'test':
+                    test_cfg = split.params.get('specs_dataset_cfg') or {}
+                    split.params.specs_dataset_cfg = {**specs_dataset_cfg, **test_cfg}
+                else:
+                    split.params.specs_dataset_cfg = specs_dataset_cfg
         super().__init__(batch_size, train, validation, test, predict, wrap, num_workers)
 
 
