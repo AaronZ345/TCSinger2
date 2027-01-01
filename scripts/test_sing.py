@@ -518,8 +518,8 @@ def parse_args():
     parser.add_argument(
         "--ddim_steps",
         type=int,
-        default=100,
-        help="number of ddim sampling steps",
+        default=25,
+        help="number of ODE sampling timesteps",
     )
     parser.add_argument(
         "--n_samples",
@@ -558,6 +558,7 @@ def parse_args():
         type=int,
         default=48000
     )
+    parser.add_argument("--prompt-type", choices=["singing", "speech", "text"], default=None)
     parser.add_argument("--sample-limit", type=int, default=None,
                         help="Optional positive limit on eligible input items; default: all.")
     parser.add_argument("--sample-seed", type=int, default=0,
@@ -617,9 +618,13 @@ def load_dict_from_tsv(tsv_path, key):
 def initialize_model(config, ckpt, device='cpu'):
     config = OmegaConf.load(config)
     model = instantiate_from_config(config.model)
-    model.load_state_dict(torch.load(ckpt, map_location='cpu')["state_dict"], strict=False)
+    incompatible = model.load_state_dict(torch.load(ckpt, map_location='cpu')["state_dict"], strict=False)
+    if any(key.startswith("model.diffusion_model.") for key in incompatible.missing_keys):
+        raise ValueError("Incomplete TCSinger2 checkpoint")
+    if hasattr(model.first_stage_model, "validate_checkpoint"):
+        model.first_stage_model.validate_checkpoint(incompatible.missing_keys, prefix="first_stage_model.")
 
-    model = model.to(device)
+    model = model.to(device).eval()
     model.cond_stage_model.to(model.device)
     model.cond_stage_model.device = model.device
     print(model.device, device, model.cond_stage_model.device)
@@ -645,11 +650,12 @@ def handle_exception(err, skipped_name=''):
 
 
 class InferDataset(Dataset):
-    def __init__(self, manifest_path, sample_limit=None, sample_seed=0):
+    def __init__(self, manifest_path, sample_limit=None, sample_seed=0, prompt_type=None):
         super().__init__()
         # Load all samples from the manifest
         samples = load_samples_from_tsv(manifest_path)
 
+        self.prompt_type = prompt_type
         self.mel_num = 80
         self.mel_downsample_rate = 2    # temporal downsample rate
         self.min_factor = 8
@@ -680,25 +686,24 @@ class InferDataset(Dataset):
         start = -1
         valid_spec = True
         # try:
-        spec = np.load(data['mel_path'])  # mel spec [80, T]
+        prompt_type = self.prompt_type or data.get("prompt_type") or "singing"
+        spec = np.load(data["mel_path"]) if data.get("mel_path") else np.zeros((self.mel_num, 1), dtype=np.float32)
+        spec = spec[:, :self.max_batch_len]
         spec_len = spec.shape[1]
-        
-        # 随机选择
-        if spec.shape[1] > self.max_batch_len:
-            print('too long', spec.shape[1])
-            start=0
-            spec = spec[:, start: start + self.max_batch_len]
-            spec_len = self.max_batch_len
-
-        prompt_list = ast.literal_eval(data['prompt_mel'])
-        prompt_mel = random.choice(prompt_list)
-        prompt=np.load(prompt_mel) 
-        if prompt.shape[1] > self.max_batch_len:
-            prompt = prompt[:, :self.max_batch_len]
+        if prompt_type == "text":
+            prompt = np.full((self.mel_num, self.min_batch_len), self.pad_value, dtype=np.float32)
+        elif prompt_type in ("singing", "speech"):
+            prompt_value = (data.get("speech_prompt_mel") or data.get("speech_mel_path") or data.get("prompt_mel")) if prompt_type == "speech" else data.get("prompt_mel")
+            if not prompt_value:
+                raise ValueError("Missing prompt mel")
+            paths = ast.literal_eval(prompt_value) if prompt_value.startswith("[") else [prompt_value]
+            prompt = np.load(random.choice(paths))[:, :self.max_batch_len]
+        else:
+            raise ValueError(f"Unknown prompt_type: {prompt_type}")
 
         # 读取f0
-        f0_path = data['audio_path'].replace('.wav', '_f0.npy')
-        f0 = np.load(f0_path)  # [T,]
+        f0_path = data.get('audio_path', '').replace('.wav', '_f0.npy')
+        f0 = np.load(f0_path) if f0_path and os.path.isfile(f0_path) else np.zeros(spec_len, dtype=np.float32)
         if f0.shape[0] > spec_len:
             start = 0
             f0 = f0[start:start+spec_len]
@@ -712,12 +717,12 @@ class InferDataset(Dataset):
 
         ph = ast.literal_eval(data['ph'])
         # if you want to use pred dur, you can use the pred_duration function of the first_stage_model, this is just a simple test
-        ph_durs = ast.literal_eval(data['ph_durs'])
+        ph_durs = ast.literal_eval(data.get('ph_durs') or data['ep_notedurs'])
         ep_pitches = ast.literal_eval(data['ep_pitches'])
         ep_notedurs = ast.literal_eval(data['ep_notedurs'])
         ep_types = ast.literal_eval(data['ep_types'])
 
-        assert len(ph) == len(ph_durs) == len(ep_pitches) == len(ep_notedurs) == len(ep_types),f'item_name: {data["item_name"]}, ph: {ph}, ph_durs: {ph_durs}, ep_pitches: {ep_pitches}, ep_notedurs: {ep_notedurs}, ep_types: {ep_types}, tech: {tech}'
+        assert len(ph) == len(ph_durs) == len(ep_pitches) == len(ep_notedurs) == len(ep_types),f'item_name: {data["item_name"]}, ph: {ph}, ph_durs: {ph_durs}, ep_pitches: {ep_pitches}, ep_notedurs: {ep_notedurs}, ep_types: {ep_types}'
         
         # mel2ph
         audio_sample_rate = 48000
@@ -759,7 +764,8 @@ class InferDataset(Dataset):
             caption += f', using Technique: {data["technique"]}'
 
         return {
-            'audio_path': data['audio_path'],
+            'audio_path': data.get('audio_path', ''),
+            'prompt_type': prompt_type,
             'prompt'    : torch.FloatTensor(prompt),
             'image'     : torch.FloatTensor(spec),   # 依旧保留，便于 debug
             'caption'   : caption,
@@ -781,6 +787,8 @@ class InferDataset(Dataset):
 
 def normalize_loudness(wav, target_loudness):
     rms = np.sqrt(np.mean(wav ** 2))
+    if rms == 0:
+        return wav
     loudness = 20 * np.log10(rms)
     gain = target_loudness - loudness
     normalized_wav = wav * 10 ** (gain / 20)
@@ -792,7 +800,7 @@ def gen_song(rank, args):
         init_process_group(backend=args.dist_config['dist_backend'], init_method=args.dist_config['dist_url'],
                            world_size=args.dist_config['world_size'] * args.num_gpus, rank=rank)
 
-    dataset = InferDataset(args.manifest_path, args.sample_limit, args.sample_seed)
+    dataset = InferDataset(args.manifest_path, args.sample_limit, args.sample_seed, args.prompt_type)
     ds_sampler = range(rank, len(dataset), args.num_gpus) if args.num_gpus > 1 else None
     if ds_sampler is not None and len(ds_sampler) == 0:
         empty = pd.DataFrame(columns=["audio_path", "caption", "name", "manifest_index"])
@@ -811,7 +819,7 @@ def gen_song(rank, args):
     }
     vocoder = instantiate_from_config(vocoder_cfg)
 
-    if args.scales != '' or args.scales is not None:
+    if args.scales:
         scales = [float(s) for s in args.scales.split('-')]
     else:
         scales = [args.scale]
@@ -897,51 +905,48 @@ def gen_song(rank, args):
                 ep_pitch_array[rng] = 99
 
         # ---------- Step 6: 整回 batch，用原字段名，后续代码基本不用动 ----------
+        pad_frames = (-spec_len) % 4
+        if pad_frames:
+            ph_array = F.pad(ph_array, (0, pad_frames), value=475)
+            ep_pitch_array = F.pad(ep_pitch_array, (0, pad_frames), value=99)
+            mel2ph = F.pad(mel2ph, (0, pad_frames), value=0)
+            f0 = F.pad(f0, (0, pad_frames), value=0)
         item['ph']        = ph= ph_array.unsqueeze(0).long()        # [1, T]
         item['ep_pitches'] = ep_pitches=ep_pitch_array.unsqueeze(0).long() # [1, T]
         item['mel2ph']    = mel2ph=mel2ph.unsqueeze(0).long()          # [1, T]
 
         for scale in scales:
-            latent_length = int(mel2ph.shape[1]//4)
+            latent_length = max(1, int(mel2ph.shape[1]//4))
             start_code = torch.randn(args.n_samples, sampler.model.first_stage_model.embed_dim, latent_length).to(device=device, dtype=torch.float32)
             shape = [sampler.model.first_stage_model.embed_dim, latent_length]
-            condition = {
-                'caption': [caption] * args.n_samples,
-                'acoustic': {'f0':torch.stack([f0] * args.n_samples),'midi':torch.stack([ep_pitches] * args.n_samples).long(),'ph':torch.stack([ph] * args.n_samples).long(),'mel2ph':torch.stack([mel2ph] * args.n_samples).long(),'prompt':torch.stack([prompt] * args.n_samples),'language':language},
-                'name': [item_name] * args.n_samples,
-                'infer':True
+            acoustic = {
+                "f0": torch.stack([f0] * args.n_samples),
+                "midi": torch.stack([ep_pitches] * args.n_samples).long(),
+                "ph": torch.stack([ph] * args.n_samples).long(),
+                "mel2ph": torch.stack([mel2ph] * args.n_samples).long(),
+                "prompt": torch.stack([prompt] * args.n_samples),
+                "language": language.repeat(args.n_samples),
+                "prompt_type": [item["prompt_type"]] * args.n_samples,
             }
+            condition = {"caption": [caption] * args.n_samples, "acoustic": acoustic,
+                         "name": [item_name] * args.n_samples, "infer": True}
             c = sampler.model.get_learned_conditioning(condition)
-            uc = None
-            if args.scale != 1.0:
-                uncondition = {
-                    'caption': [uncond_caption] * args.n_samples,
-                    'acoustic': {'f0':torch.stack([f0] * args.n_samples),'midi':torch.stack([ep_pitches] * args.n_samples).long(),'ph':torch.stack([ph] * args.n_samples).long(),'mel2ph':torch.stack([mel2ph] * args.n_samples).long(),'prompt':torch.stack([prompt] * args.n_samples),'language':language},
-                    'name': [item_name] * args.n_samples,
-                    'infer':True
-                }
-                uc = sampler.model.get_learned_conditioning(uncondition)
+            c = sampler.model.prepare_prompt_condition(c)
+            null_type = "none" if hasattr(sampler.model.first_stage_model, "encode_prompt") else item["prompt_type"]
+            uncondition = {"caption": [""] * args.n_samples,
+                           "acoustic": {**acoustic, "prompt_type": [null_type] * args.n_samples},
+                           "name": [item_name] * args.n_samples, "infer": True}
+            uncondition["acoustic"].pop("prompt_embed", None)
+            uc = sampler.model.prepare_prompt_condition(sampler.model.get_learned_conditioning(uncondition))
 
-            if 'prompt_embed' not in c['acoustic'].keys():
-                cc = c['acoustic']['prompt']
-                cc=sampler.model.encode_first_stage(cc)
-                zc=sampler.model.get_first_stage_encoding(cc).detach()
-                c['acoustic']['prompt_embed']=zc.to(device)
-
-            if 'prompt_embed' not in uc['acoustic'].keys():
-                cc = uc['acoustic']['prompt']
-                cc=sampler.model.encode_first_stage(cc)
-                zc=sampler.model.get_first_stage_encoding(cc).detach()
-                uc['acoustic']['prompt_embed']=zc.to(device) 
-
-            samples_ddim, _,f0_pred = sampler.sample_cfg(S=args.ddim_steps,
+            samples_ddim, _,f0_pred = sampler.sample_cfg(timesteps=args.ddim_steps,
                                                 cond=c,
                                                 batch_size=args.n_samples,
                                                 shape=shape,
                                                 verbose=False,
                                                 unconditional_guidance_scale=scale,
                                                 unconditional_conditioning=uc,
-                                                x_T=start_code)
+                                                x_latent=start_code)
             x_samples_ddim = sampler.model.decode_first_stage(samples_ddim)
             cond_gtcodec_wavs = []
             for idx, spec in enumerate(x_samples_ddim):
@@ -951,7 +956,7 @@ def gen_song(rank, args):
         
 
         gt_path=item['audio_path']
-        gt_wav=sf.read(gt_path)[0]
+        gt_wav = sf.read(gt_path)[0] if gt_path and os.path.isfile(gt_path) else None
         
         for scale in scales:
             cond_gtcodec_dir = os.path.join(save_dir, f'cond_gtcodec_scale_{scale}')
@@ -969,8 +974,9 @@ def gen_song(rank, args):
                 csv_data['manifest_index'].append(item['manifest_index'])
                 
                 gt_sing_path = os.path.join(cond_gtcodec_dir, f"{rank}-{item_idx:04d}[{wav_idx}][gt].wav")
-                gt_sing = normalize_loudness(gt_wav, -23)
-                sf.write(safe_path(gt_sing_path), gt_sing,48000, subtype='PCM_16')
+                if gt_wav is not None:
+                    gt_sing = normalize_loudness(gt_wav, -23)
+                    sf.write(safe_path(gt_sing_path), gt_sing,48000, subtype='PCM_16')
                 
         results.append(item)
         item_idx += 1

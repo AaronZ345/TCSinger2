@@ -6,6 +6,8 @@ import pandas as pd
 import glob
 from typing import Dict, Any, Optional, List
 import ast
+import os
+from torch.utils.data import default_collate
 
 logger = logging.getLogger(f"main.{__name__}")
 
@@ -636,7 +638,8 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         # --------------------------------------------------------------
         #  Singing spec & f0 -----------------------------------------
         # --------------------------------------------------------------
-        spec_singing = self._pad_or_crop(np.load(row['mel_path']), L, pad_value=PAD_MEL_VAL)
+        singing = np.load(row['mel_path'])
+        spec_singing = self._pad_or_crop(singing, L, pad_value=PAD_MEL_VAL)
 
         f0_path = row['audio_path'].replace('.wav', '_f0.npy')
         f0 = np.load(f0_path)  # [1, T] or [T]
@@ -649,21 +652,24 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         # --------------------------------------------------------------
         if 'speech_mel_path' not in row or pd.isna(row['speech_mel_path']):
             raise KeyError("Manifest missing required column 'speech_mel_path'.")
-        spec_speech = self._pad_or_crop(np.load(row['speech_mel_path']), L, pad_value=PAD_MEL_VAL)
+        speech = np.load(row['speech_mel_path'])
+        spec_speech = self._pad_or_crop(speech, L, pad_value=PAD_MEL_VAL)
 
         # --------------------------------------------------------------
         #  Diff pairs (singing / speech) -------------------
         # --------------------------------------------------------------
-        for i in range(1, 5):
-            sing_key   = f'singing_diff{i}_path'
-            speech_key = f'speech_diff{i}_path'
-
-            if sing_key in row and pd.notna(row[sing_key]):
-                item["neg_singing"].append(
-                    self._pad_or_crop(np.load(row[sing_key]), L))
-            if speech_key in row and pd.notna(row[speech_key]):
-                item["neg_speech"].append(
-                    self._pad_or_crop(np.load(row[speech_key]), L))
+        for kind, source in (("singing", row["mel_path"]), ("speech", row["speech_mel_path"])):
+            key = "neg_" + kind
+            item[key + "_lengths"] = []
+            seen = {os.path.realpath(source)}
+            for i in range(1, 5):
+                path = row.get(f"{kind}_diff{i}_path")
+                if path is None or pd.isna(path) or os.path.realpath(path) in seen:
+                    continue
+                seen.add(os.path.realpath(path))
+                mel = np.load(path)
+                item[key].append(self._pad_or_crop(mel, L))
+                item[key + "_lengths"].append(min(L, mel.shape[-1]))
 
         # --------------------------------------------------------------
         #  Assemble output ------------------------------------------
@@ -676,11 +682,34 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
             'pitch_array' : pitch_array,
             'neg_singing' : item['neg_singing'], 
             'neg_speech'  : item['neg_speech'],
-            'caption'     : caption
+            'caption'     : caption,
+            'item_name'   : str(row.get('item_name', row['audio_path'])),
+            'singing_lengths': min(L, singing.shape[-1]),
+            'speech_lengths': min(L, speech.shape[-1])
         })
         if self.split == 'test':
             item['f_name'] = row['name']
         return item
+
+
+    def collater(self, samples):
+        negative_keys = ("neg_singing", "neg_speech")
+        ignored = set(negative_keys) | {key + "_lengths" for key in negative_keys}
+        batch = default_collate([{k: v for k, v in sample.items() if k not in ignored}
+                                 for sample in samples])
+        for key in negative_keys:
+            count = max(len(sample[key]) for sample in samples)
+            shape = (len(samples), count, *samples[0]["image"].shape)
+            batch[key] = torch.full(shape, PAD_MEL_VAL, dtype=torch.float32)
+            batch[key + "_mask"] = torch.zeros((len(samples), count), dtype=torch.bool)
+            batch[key + "_lengths"] = torch.zeros((len(samples), count), dtype=torch.long)
+            for i, sample in enumerate(samples):
+                length = len(sample[key])
+                if length:
+                    batch[key][i, :length] = torch.from_numpy(np.stack(sample[key]))
+                    batch[key + "_mask"][i, :length] = True
+                    batch[key + "_lengths"][i, :length] = torch.tensor(sample[key + "_lengths"])
+        return batch
 
 
 # Convenience wrappers ---------------------------------------------------------

@@ -241,6 +241,7 @@ class DataModuleFromConfig(pl.LightningDataModule):# batchloader outputshape sho
         else:
             return DataLoader(self.datasets["train"], batch_size=self.batch_size ,# sampler=DistributedSampler # np.arange(100),
                             num_workers=self.num_workers, shuffle=True,
+                            collate_fn=getattr(self.datasets["train"], "collater", None),
                             worker_init_fn=init_fn)
 
     def _val_dataloader(self, shuffle=False):
@@ -257,6 +258,7 @@ class DataModuleFromConfig(pl.LightningDataModule):# batchloader outputshape sho
             return DataLoader(self.datasets["validation"],
                             batch_size=self.batch_size,
                             num_workers=self.num_workers,
+                            collate_fn=getattr(self.datasets["validation"], "collater", None),
                             worker_init_fn=init_fn,
                             shuffle=shuffle)
 
@@ -264,7 +266,8 @@ class DataModuleFromConfig(pl.LightningDataModule):# batchloader outputshape sho
         init_fn = None
         # do not shuffle dataloader for iterable dataset
         return DataLoader(self.datasets["test"], batch_size=self.batch_size,
-                          num_workers=self.num_workers, worker_init_fn=init_fn, shuffle=shuffle)
+                          num_workers=self.num_workers, worker_init_fn=init_fn, shuffle=shuffle,
+                          collate_fn=getattr(self.datasets["test"], "collater", None))
 
     def _predict_dataloader(self, shuffle=False):
         init_fn = None
@@ -832,7 +835,9 @@ if __name__ == "__main__":
                 raise
         elif opt.val:
             trainer.validate(model, data)
-        if not opt.no_test and not trainer.interrupted:
+        if not opt.no_test and not trainer.interrupted and "test" not in data.dataset_configs and not opt.train and not opt.val:
+            raise ValueError("A test dataset must be configured for testing")
+        if not opt.no_test and not trainer.interrupted and "test" in data.dataset_configs:
             if not opt.train and hasattr(opt,'ckpt_path'):# just test the ckeckpoint, without training
                 trainer.test(model, data, ckpt_path = opt.ckpt_path)
             else:# test the model after trainning

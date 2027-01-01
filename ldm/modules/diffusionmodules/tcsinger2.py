@@ -60,6 +60,9 @@ class MoE(nn.Module):
         })
 
     def gumbel_softmax(self, logits, temperature, hard=False):
+        if not self.training:
+            index = logits.argmax(dim=-1, keepdim=True)
+            return torch.zeros_like(logits).scatter_(-1, index, 1.0)
         gumbels = -torch.empty_like(logits).exponential_().log()
         gumbels = (logits + gumbels) / temperature
         y_soft = gumbels.softmax(dim=-1)
@@ -441,7 +444,7 @@ class Singer(nn.Module):
             loss += loss_tmp
         loss = loss/len(self.blocks)
         
-        if self.loss_w>0.01:
+        if self.training and self.loss_w>0.01:
             self.loss_w*=0.9999
         loss *= self.loss_w #加系数防止影响过大
         
@@ -489,7 +492,7 @@ class Singer(nn.Module):
         print(f"theta {theta} rope scaling {rope_scaling_factor} ntk {ntk_factor}")
 
         freqs = 1.0 / (theta ** (
-            torch.arange(0, dim, 2)[: (dim // 2)].float().cuda() / dim
+            torch.arange(0, dim, 2)[: (dim // 2)].float() / dim
         ))
         t = torch.arange(end, device=freqs.device, dtype=torch.float)  # type: ignore
         t = t / rope_scaling_factor
@@ -511,7 +514,7 @@ class TCSinger2(Singer):
         num_heads=16,
         max_len = 1000,num_experts=4,ori_dim=1024
     ):
-        super().__init__(in_channels, context_dim, hidden_size, depth, num_heads,max_len= max_len,num_experts=num_experts)
+        super().__init__(in_channels, context_dim, hidden_size, depth, num_heads,max_len= max_len,num_experts=num_experts,ori_dim=ori_dim)
 
         self.initialize_weights()
 

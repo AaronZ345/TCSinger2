@@ -1,9 +1,15 @@
 model:
   base_learning_rate: 4.5e-06
-  target: ldm.models.autoencoder1d.AutoencoderKL
+  target: ldm.models.autoencoder1d_con.AutoencoderKL
   params:
     embed_dim: 20
-    monitor: val/rec_loss
+    monitor: val/loss
+    ckpt_path: logs/*_ae_singing/checkpoints/last.ckpt
+    text_encoder_config:
+      target: ldm.modules.encoders.modules.FrozenTextVocalEmbedder
+      params:
+        version: useful_ckpts/flan-t5-large
+        max_length: 80
     ddconfig:
       double_z: true
       in_channels: 80
@@ -41,6 +47,8 @@ model:
         disc_weight: 0.5
         disc_in_channels: 1
         disc_loss: mse
+        reconstruction_loss: l2
+        generator_loss: mse
         disc_factor: 2
         disc_conditional: false
         r1_reg_weight: 3

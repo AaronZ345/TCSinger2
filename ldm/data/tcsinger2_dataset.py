@@ -495,7 +495,7 @@ ph_set = [
 
 class JoinManifestSpecs(torch.utils.data.Dataset):
     def __init__(self, split, main_spec_dir_path, other_spec_dir_path, mel_num=80, mode='pad', spec_crop_len=1248,
-                 pad_value=-5, drop=0, max_tokens=80000, **kwargs):
+                 pad_value=-5, drop=0, max_tokens=80000, cond_drop=None, **kwargs):
         super().__init__()
         self.split = split
         self.max_batch_len = spec_crop_len 
@@ -503,6 +503,7 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         self.min_factor = 8
         self.mel_num = mel_num
         self.drop = drop
+        self.cond_drop = cond_drop
         self.pad_value = pad_value
         self.max_tokens = max_tokens
         assert mode in ['pad', 'tile']
@@ -583,7 +584,8 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
             'midi': to_dict['ep_pitches'],
             'mel2ph': to_dict['mel2ph'],
             'prompt': to_dict['prompt'],
-            'language': torch.Tensor(to_dict['language']).long()
+            'language': torch.Tensor(to_dict['language']).long(),
+            'prompt_type': to_dict['prompt_type']
             },
             'infer': False
         }
@@ -608,13 +610,33 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
             spec = spec[:, start: start + self.max_batch_len]
             spec_len = self.max_batch_len
 
-        prompt_list = ast.literal_eval(data['prompt_mel'])
-        prompt_mel = random.choice(prompt_list)
-        prompt=np.load(prompt_mel)  # [80, T]
-        if np.random.rand() < 0.1:
-            prompt = np.ones((self.mel_num, self.min_batch_len)).astype(np.float32) * self.pad_value
-        elif np.random.rand() > 0.9:
-            prompt_mel=spec
+        prompt_type = data.get("prompt_type")
+        explicit_prompt_type = isinstance(prompt_type, str) and bool(prompt_type.strip())
+        speech_keys = ("speech_prompt_mel", "speech_mel_path")
+        if not explicit_prompt_type:
+            if self.cond_drop is None:
+                prompt_type = "singing"
+            else:
+                options = ["singing", "text"]
+                if any(isinstance(data.get(k), str) and data.get(k).strip() for k in speech_keys):
+                    options.append("speech")
+                prompt_type = random.choice(options) if self.split == "train" else "singing"
+        if self.cond_drop and self.split == "train" and np.random.rand() < self.cond_drop:
+            prompt_type = "none"
+        if prompt_type in ("text", "none"):
+            prompt = np.full((self.mel_num, self.min_batch_len), self.pad_value, dtype=np.float32)
+        elif prompt_type in ("singing", "speech"):
+            prompt_value = data.get("prompt_mel")
+            if prompt_type == "speech":
+                keys = speech_keys + (("prompt_mel",) if explicit_prompt_type else ())
+                prompt_value = next((data.get(k) for k in keys
+                                     if isinstance(data.get(k), str) and data.get(k).strip()), None)
+            if not isinstance(prompt_value, str):
+                raise ValueError("Missing prompt mel")
+            prompt_list = ast.literal_eval(prompt_value) if prompt_value.startswith("[") else [prompt_value]
+            prompt = np.load(random.choice(prompt_list))
+        else:
+            raise ValueError(f"Unknown prompt_type: {prompt_type}")
         if prompt.shape[1] > self.max_batch_len:
             prompt = prompt[:, :self.max_batch_len]
 
@@ -712,17 +734,19 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         # Adding language_id
         language_id = self.language_to_id[data['language']]
 
-        caption=''
-        if np.random.rand() > 0.1:
-            caption += f', A Singer: {data["singer"]}'
-        if np.random.rand() > 0.1:
-            caption += f', in Language: {data["language"]},'
-        if data['emotion'] !='no' and np.random.rand() > 0.1:
-            caption += f', with Emotion: {data["emotion"]} and Singing Method: {data["singing_method"]},'
-        if data['technique'] != 'no' and np.random.rand() > 0.1:
-            caption += f', using Technique: {data["technique"]}'
+        caption = ""
+        if prompt_type != "none":
+            if self.cond_drop is not None or np.random.rand() > 0.1:
+                caption += f', A Singer: {data["singer"]}'
+            if self.cond_drop is not None or np.random.rand() > 0.1:
+                caption += f', in Language: {data["language"]},'
+            if data['emotion'] != 'no' and (self.cond_drop is not None or np.random.rand() > 0.1):
+                caption += f', with Emotion: {data["emotion"]} and Singing Method: {data["singing_method"]},'
+            if data['technique'] != 'no' and (self.cond_drop is not None or np.random.rand() > 0.1):
+                caption += f', using Technique: {data["technique"]}'
 
         item['prompt'] = prompt
+        item['prompt_type'] = prompt_type
         item['image'] = spec
         item['caption'] = caption
         item['f0'] = f0
