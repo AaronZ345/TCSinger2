@@ -1,9 +1,13 @@
 import pandas as pd
 import ast
-import json
 import os
-import re
-from glob import glob
+from collections import defaultdict
+from itertools import islice
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ldm.data.manifest import performer
 
 # 读取 TSV 文件
 filename = './data/new/data.tsv'  # 输入文件路径
@@ -26,52 +30,6 @@ tech_cols = [
 # 解析ph列
 df['ph'] = df['ph'].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) else x)
 
-
-def calculate_prompt_mel(mel_path, max_prompts=10):
-    """
-    根据 mel_path 计算多个 prompt_mel：
-    1. 提取 _mel.npy 之前的数字部分。
-    2. 扫描同目录下所有符合 _mel.npy 文件。
-    3. 找到与目标数字最接近的多个路径（最多 max_prompts 个）。
-    """
-
-    if not isinstance(mel_path, str) or not os.path.exists(mel_path):
-        print(f"mel file not found, skip: {mel_path}")
-        return None
-
-    if not isinstance(mel_path, str):
-        assert False, f'Invalid input, mel_path is not a string: {mel_path}'
-
-    base_dir = os.path.dirname(mel_path)  # 获取文件所在目录
-    filename = os.path.basename(mel_path)  # 获取文件名
-
-    # 正则匹配 _mel.npy 之前的数字部分
-    match = re.search(r'(\d+)_mel\.npy$', filename)
-    if not match:
-        assert False, f'Invalid format, prompt mel not found for {mel_path}'
-
-    original_number = int(match.group(1))  # 提取数字
-    pattern = os.path.join(base_dir, '*_mel.npy')  # 匹配所有 _mel.npy 文件
-    candidate_files = glob(pattern)  # 扫描符合条件的文件
-
-    # 提取文件中的数字部分，并排除自己
-    def extract_number(file):
-        m = re.search(r'(\d+)_mel\.npy$', file)
-        return int(m.group(1)) if m else None
-
-    valid_files = [(file, extract_number(file)) for file in candidate_files]
-    valid_files = [(file, num) for file, num in valid_files 
-                   if num is not None and file != mel_path]
-
-    if not valid_files:
-        print(f'No valid mel files found in {base_dir} excluding {mel_path}')
-        return None
-
-    # 按数字与原始数字的距离排序
-    valid_files.sort(key=lambda x: abs(x[1] - original_number))
-
-    # 获取距离最接近的多个文件路径（最多 max_prompts 个）
-    return [file for file, _ in valid_files[:max_prompts]]
 
 for col in df.columns:
     if col == 'speech_fn':
@@ -153,26 +111,54 @@ for i, row in df.iterrows():
                   if isinstance(row.get(col), list) and 1 in row[col]]
     df.at[i, 'technique'] = ' and '.join(techniques) if techniques else 'no'
 
+def group_key(row):
+    return row.get('split', ''), performer(row)
+
+
+groups = defaultdict(dict)
+owners = {}
+for _, row in df.iterrows():
+    path = os.path.realpath(row['mel_path'])
+    key = group_key(row)
+    if owners.setdefault(path, key) != key:
+        raise ValueError(f"Ambiguous mel path: {path}")
+    if key[1] is not None:
+        groups[key][path] = row['mel_path']
+
+
 def choose_prompt(row):
-    if row.get('prompt_type') == 'text':
+    kind = row.get('prompt_type')
+    if kind == 'text':
         return []
-    for key in ('speech_prompt_mel', 'speech_mel_path') if row.get('prompt_type') == 'speech' else ('prompt_mel',):
-        value = row.get(key)
+    key = group_key(row)
+    target = os.path.realpath(row['mel_path'])
+    fields = ('speech_prompt_mel', 'speech_mel_path', 'prompt_mel') if kind == 'speech' else ('prompt_mel',)
+    for field in fields:
+        value = row.get(field)
         if isinstance(value, str) and value.strip():
-            return ast.literal_eval(value) if value.lstrip().startswith('[') else [value]
-        if isinstance(value, list) and value:
-            return value
-    value = row.get('prompt_mel')
-    if row.get('prompt_type') == 'speech':
-        if isinstance(value, str) and value.strip():
-            return ast.literal_eval(value) if value.lstrip().startswith('[') else [value]
-        if isinstance(value, list) and value:
-            return value
-        return None
-    return calculate_prompt_mel(row['mel_path'], max_prompts=10)
+            paths = ast.literal_eval(value) if value.lstrip().startswith('[') else [value]
+            if not paths:
+                continue
+            if not isinstance(paths, list):
+                raise ValueError(field)
+            for path in paths:
+                source = os.path.realpath(path)
+                if source == target or owners.get(source, key) != key:
+                    raise ValueError(f"Invalid reference: {path}")
+            return paths
+    if kind == 'speech':
+        raise ValueError(f"Missing speech prompt for {row['item_name']}")
+    candidates = (path for source, path in groups[key].items() if source != target)
+    return list(islice(candidates, 10))
+
 
 df['prompt_mel'] = df.apply(choose_prompt, axis=1)
-df = df[df['prompt_mel'].apply(lambda x: x is not None)]
+if 'prompt_type' not in df:
+    df['prompt_type'] = ''
+missing = ~df['prompt_mel'].astype(bool)
+untyped = df['prompt_type'].fillna('').eq('')
+df.loc[missing & untyped & df.apply(performer, axis=1).isna(), 'prompt_type'] = 'text'
+df = df[~missing | df['prompt_type'].eq('text')]
 
 # 统计剩余数据的总duration
 total_duration = df['duration'].sum()

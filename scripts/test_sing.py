@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 from vocoder.hifigan import HifiGAN
 from ldm.models.diffusion.cfm1_audio_sampler import CFMSampler
 from ldm.util import instantiate_from_config
+from ldm.data.prompts import prompt_paths, style_caption
 import random
 import pandas as pd
 from typing import Union
@@ -664,7 +665,8 @@ class InferDataset(Dataset):
         self.max_batch_len = 3760
         
         self.items = [dict(sample, manifest_index=index, name=sample['item_name'])
-                      for index, sample in enumerate(samples) if float(sample['duration']) <= 20]
+                      for index, sample in enumerate(samples)
+                      if (sample.get("split", "test") or "").strip().lower() == "test" and float(sample["duration"]) <= 20]
         if not self.items:
             raise ValueError("Manifest has no eligible items with duration <= 20 seconds")
         if sample_limit is not None:
@@ -682,94 +684,32 @@ class InferDataset(Dataset):
     def __getitem__(self, index):
         data = self.items[index]
 
-        item = {}
-        start = -1
-        valid_spec = True
-        # try:
         prompt_type = self.prompt_type or data.get("prompt_type") or "singing"
-        spec = np.load(data["mel_path"]) if data.get("mel_path") else np.zeros((self.mel_num, 1), dtype=np.float32)
-        spec = spec[:, :self.max_batch_len]
-        spec_len = spec.shape[1]
         if prompt_type == "text":
             prompt = np.full((self.mel_num, self.min_batch_len), self.pad_value, dtype=np.float32)
-        elif prompt_type in ("singing", "speech"):
-            prompt_value = (data.get("speech_prompt_mel") or data.get("speech_mel_path") or data.get("prompt_mel")) if prompt_type == "speech" else data.get("prompt_mel")
-            if not prompt_value:
-                raise ValueError("Missing prompt mel")
-            paths = ast.literal_eval(prompt_value) if prompt_value.startswith("[") else [prompt_value]
-            prompt = np.load(random.choice(paths))[:, :self.max_batch_len]
         else:
-            raise ValueError(f"Unknown prompt_type: {prompt_type}")
-
-        # 读取f0
-        f0_path = data.get('audio_path', '').replace('.wav', '_f0.npy')
-        f0 = np.load(f0_path) if f0_path and os.path.isfile(f0_path) else np.zeros(spec_len, dtype=np.float32)
-        if f0.shape[0] > spec_len:
-            start = 0
-            f0 = f0[start:start+spec_len]
-        else:
-            # 如果f0比mel短则截断mel或稍后pad
-            min_len = min(f0.shape[0], spec_len)
-            f0 = f0[:min_len]
-            spec = spec[:, :min_len]
-            spec_len = min_len
-        f0 = f0[np.newaxis, :]  # [1, T]
+            paths = prompt_paths(data, prompt_type)
+            prompt = np.load(paths[0], allow_pickle=False)[:, :self.max_batch_len]
 
         ph = ast.literal_eval(data['ph'])
-        # if you want to use pred dur, you can use the pred_duration function of the first_stage_model, this is just a simple test
-        ph_durs = ast.literal_eval(data.get('ph_durs') or data['ep_notedurs'])
         ep_pitches = ast.literal_eval(data['ep_pitches'])
         ep_notedurs = ast.literal_eval(data['ep_notedurs'])
         ep_types = ast.literal_eval(data['ep_types'])
-
-        assert len(ph) == len(ph_durs) == len(ep_pitches) == len(ep_notedurs) == len(ep_types),f'item_name: {data["item_name"]}, ph: {ph}, ph_durs: {ph_durs}, ep_pitches: {ep_pitches}, ep_notedurs: {ep_notedurs}, ep_types: {ep_types}'
-        
-        # mel2ph
-        audio_sample_rate = 48000
-        hop_size = 256
-
-        mel2ph = np.zeros((spec_len,), dtype=np.int32)
-        current_frame = 0
-        for i_ph, dur in enumerate(ph_durs):
-            if dur <= 0:
-                # 如跳过：继续下一个音素
-                # 或者将dur视作0，不填充
-                continue
-            # 持续时间转为mel帧数
-            frames = int(dur * audio_sample_rate / hop_size + 0.5)
-            end_frame = current_frame + frames
-            if end_frame > spec_len:
-                # 如果超过mel长度，则截断
-                end_frame = spec_len
-            # 将对应区间的mel帧标记为此音素
-            # 通常mel2ph从1开始编号音素
-            mel2ph[current_frame:end_frame] = i_ph + 1
-            # 更新下一个音素的起始帧位置
-            current_frame = end_frame
-            # 如果已经填满整个mel长度，则跳出循环
-            if current_frame >= spec_len:
-                break
+        if not ph or not len(ph) == len(ep_pitches) == len(ep_notedurs) == len(ep_types):
+            raise ValueError(f"Invalid score length for {data['item_name']}")
 
         ph2id = {ph: idx for idx, ph in enumerate(ph_set)}
         ph = [ph2id[p] for p in ph]
 
         language_id = self.language_to_id[data['language']]
 
-        caption=''
-        caption += f', A Singer: {data["singer"]}'
-        caption += f', in Language: {data["language"]},'
-        if data['emotion'] !='no':
-            caption += f', with Emotion: {data["emotion"]} and Singing Method: {data["singing_method"]},'
-        if data['technique'] !='no':
-            caption += f', using Technique: {data["technique"]}'
+        caption = style_caption(data, prompt_type)
 
         return {
             'audio_path': data.get('audio_path', ''),
             'prompt_type': prompt_type,
             'prompt'    : torch.FloatTensor(prompt),
-            'image'     : torch.FloatTensor(spec),   # 依旧保留，便于 debug
             'caption'   : caption,
-            'f0'        : torch.FloatTensor(f0),
             'name'      : data['item_name'],
             'manifest_index': data['manifest_index'],
             'ph_seq'    : torch.LongTensor(ph),       
@@ -777,9 +717,7 @@ class InferDataset(Dataset):
             'ep_notedurs': torch.FloatTensor(ep_notedurs),  # [N_ph]
             'ep_types'  : torch.LongTensor(ep_types),     # [N_ph
             'language'  : torch.LongTensor([language_id]),
-            'ph_durs': torch.FloatTensor(ph_durs),  # [N_ph]
         }     
-        # return item
 
     def collator(self, samples):
 
@@ -839,7 +777,6 @@ def gen_song(rank, args):
         item = batch[0]
         item_name = item['name']
 
-        f0 = item['f0'].to(device)
         ph_seq        = item['ph_seq'].to(device)        # [N_ph]
         ep_pitch_seq  = item['ep_pitch_seq'].to(device)  # [N_ph]
         ep_notedurs = item['ep_notedurs'].to(device)  # [N_ph]
@@ -847,8 +784,6 @@ def gen_song(rank, args):
         caption = item['caption']
         prompt = item['prompt'].to(device)
         language = item['language'].to(device)
-        ph_durs = item['ph_durs'].to(device)  # [N_ph]
-        
         uncond_caption = ""
 
         cond_gtcodec_wavs_dict = {}
@@ -874,13 +809,8 @@ def gen_song(rank, args):
         ph_array        = torch.repeat_interleave(ph_seq,       dur_frames)  # [T]
         ep_pitch_array  = torch.repeat_interleave(ep_pitch_seq, dur_frames)  # [T]
 
-        # ---------- Step 4: (可选) 如果生成长度和 spec 不一致，就截断或 pad ----------
         spec_len = ph_array.shape[0]
-        if f0.shape[-1] < spec_len:             # pad f0
-            pad = spec_len - f0.shape[-1]
-            f0 = F.pad(f0, (0, pad), value=0)
-        elif f0.shape[-1] > spec_len:           # 截断 f0
-            f0 = f0[..., :spec_len]
+        f0 = torch.zeros(1, spec_len, device=device)
 
         # ---------- Step 5: 生成 mask ----------
         ph_val, start_idx, length = mel2ph[0], 0, 1

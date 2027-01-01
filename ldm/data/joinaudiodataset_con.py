@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import logging
 import pandas as pd
-import glob
+from ldm.data.manifest import load_manifest
 from typing import Dict, Any, Optional, List
 import ast
 import os
@@ -529,34 +529,9 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         self.ph2id = {p: i for i, p in enumerate(ph_set)}
         self.default_phoneme_id = PAD_PH_ID
 
-        # ------------------------------------------------------------------
-        # Load & concatenate all manifest TSVs found in *spec_dir_path*
-        # ------------------------------------------------------------------
-        manifest_files = []
-        for dir_path in spec_dir_path.split(','):
-            manifest_files += glob.glob(f"{dir_path}/**/*.tsv", recursive=True)
-
-        if not manifest_files:
-            raise FileNotFoundError(
-                f"No manifest TSV files found under: {spec_dir_path}")
-
-        df_list = [pd.read_csv(fp, sep='\t') for fp in manifest_files]
-        df = pd.concat(df_list, ignore_index=True)
-
-        # ------------------------------------------------------------------
-        # Split handling
-        # ------------------------------------------------------------------
-        if split == 'train':
-            self.dataset = df.iloc[100:]
-        elif split in {'valid', 'val'}:
-            self.dataset = df.iloc[:100]
-        elif split == 'test':
-            df = self._add_name_num(df)
-            self.dataset = df
-        else:
-            raise ValueError(f"Unknown split '{split}'")
-
-        self.dataset.reset_index(drop=True, inplace=True)
+        self.dataset = load_manifest(spec_dir_path, split)
+        if split == 'test':
+            self.dataset = self._add_name_num(self.dataset)
         print(f'{split} dataset len:', len(self.dataset))
 
     @staticmethod
@@ -650,7 +625,7 @@ class JoinManifestSpecs(torch.utils.data.Dataset):
         # --------------------------------------------------------------
         #  Speech spec -----------------------------------------------
         # --------------------------------------------------------------
-        if 'speech_mel_path' not in row or pd.isna(row['speech_mel_path']):
+        if 'speech_mel_path' not in row or pd.isna(row['speech_mel_path']) or not row['speech_mel_path']:
             raise KeyError("Manifest missing required column 'speech_mel_path'.")
         speech = np.load(row['speech_mel_path'])
         spec_speech = self._pad_or_crop(speech, L, pad_value=PAD_MEL_VAL)
